@@ -86,8 +86,8 @@ fn normalize_pdf_name_escapes(body: &[u8]) -> Vec<u8> {
             out.push(b'/');
             i += 1;
             while i < dict.len() && !is_pdf_delim(dict[i]) {
-                if dict[i] == b'#' && i + 2 < dict.len() {
-                    if let (Some(hi), Some(lo)) = (hex_val(dict[i + 1]), hex_val(dict[i + 2])) {
+                if dict[i] == b'#' && i + 2 < dict.len()
+                    && let (Some(hi), Some(lo)) = (hex_val(dict[i + 1]), hex_val(dict[i + 2])) {
                         let decoded = (hi << 4) | lo;
                         // Only unescape printable non-delimiter ASCII name bytes
                         if (0x21..=0x7E).contains(&decoded) && !is_pdf_delim(decoded) {
@@ -96,7 +96,6 @@ fn normalize_pdf_name_escapes(body: &[u8]) -> Vec<u8> {
                             continue;
                         }
                     }
-                }
                 out.push(dict[i]);
                 i += 1;
             }
@@ -163,12 +162,11 @@ fn parse_pdf_string_value(data: &[u8], pos: usize) -> Option<(String, usize)> {
             hex_chars.push(b'0');
         }
         let mut raw = Vec::with_capacity(hex_chars.len() / 2);
-        for pair in hex_chars.chunks_exact(2) {
-            if let Ok(s) = std::str::from_utf8(pair) {
-                if let Ok(byte) = u8::from_str_radix(s, 16) {
+        for pair in hex_chars.as_chunks::<2>().0 {
+            if let Ok(s) = std::str::from_utf8(pair)
+                && let Ok(byte) = u8::from_str_radix(s, 16) {
                     raw.push(byte);
                 }
-            }
         }
         let decoded = decode_pdf_text_bytes(&raw);
         return Some((sanitize_display_string(&decoded, 220), cur.saturating_add(1)));
@@ -179,7 +177,7 @@ fn parse_pdf_string_value(data: &[u8], pos: usize) -> Option<(String, usize)> {
 fn decode_pdf_text_bytes(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
         let u16s: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&u16s)
@@ -592,9 +590,9 @@ pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
     for obj in &objects {
         // /Info fields
         for &(key, title, sev) in info_keys {
-            if let Some(rel) = find_pdf_key(&obj.body, key) {
-                if let Some((val, _)) = parse_pdf_string_value(&obj.body, rel + key.len()) {
-                    if !val.is_empty() {
+            if let Some(rel) = find_pdf_key(&obj.body, key)
+                && let Some((val, _)) = parse_pdf_string_value(&obj.body, rel + key.len())
+                    && !val.is_empty() {
                         seq += 1;
                         if !summary_tags.iter().any(|t| t == "PDF /INFO") {
                             summary_tags.push("PDF /INFO".to_string());
@@ -611,8 +609,6 @@ pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
                             removable: true,
                         });
                     }
-                }
-            }
         }
 
         // XMP Metadata streams
@@ -837,10 +833,7 @@ fn strip_pdf_dict_key(body: &[u8], key: &[u8]) -> Vec<u8> {
     let mut dict = body[..dict_limit].to_vec();
     let tail = &body[dict_limit..];
 
-    loop {
-        let Some(pos) = find_pdf_key(&dict, key) else {
-            break;
-        };
+    while let Some(pos) = find_pdf_key(&dict, key) {
         let mut cur = skip_ws(&dict, pos + key.len());
         if cur >= dict.len() {
             dict.drain(pos..);
@@ -1014,8 +1007,8 @@ fn extract_visible_text_lines(objects: &[PdfObject]) -> Vec<String> {
         let mut i = 0usize;
         let mut cur_line = String::new();
         while i < stream.len() {
-            if stream[i] == b'(' {
-                if let Some((txt, next)) = parse_pdf_string_value(&stream, i) {
+            if stream[i] == b'('
+                && let Some((txt, next)) = parse_pdf_string_value(&stream, i) {
                     if !txt.is_empty() {
                         if !cur_line.is_empty() {
                             cur_line.push(' ');
@@ -1025,7 +1018,6 @@ fn extract_visible_text_lines(objects: &[PdfObject]) -> Vec<String> {
                     i = next;
                     continue;
                 }
-            }
             if stream[i..].starts_with(b"ET") && !cur_line.is_empty() {
                 lines.push(std::mem::take(&mut cur_line));
             }
@@ -1251,8 +1243,8 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
     let rebuilt = emit_clean_pdf(&clean_objects, root_obj_num);
     // Fail-safe verification: if a malformed/mutated PDF still retains any removable finding
     // after structural rewrite, automatically escalate to clean Nuclear Flatten so 0 findings survive.
-    if let Ok(check) = inspect_pdf(&rebuilt) {
-        if check.findings.iter().any(|f| f.removable) {
+    if let Ok(check) = inspect_pdf(&rebuilt)
+        && check.findings.iter().any(|f| f.removable) {
             let lines = extract_visible_text_lines(&all_latest);
             let flat = build_nuclear_flattened_pdf(&lines);
             return Ok((
@@ -1263,7 +1255,6 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
                 ],
             ));
         }
-    }
     Ok((
         rebuilt,
         FileFormat::Pdf,

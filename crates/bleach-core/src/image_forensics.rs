@@ -68,6 +68,7 @@ fn read_exif_rationals(tiff: &[u8], val_off: usize, count: usize, le: bool) -> O
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_exif_ifd(
     tiff: &[u8],
     tiff_base_offset: usize,
@@ -245,9 +246,9 @@ fn parse_exif_ifd(
             .saturating_add(capped_entries.saturating_mul(12));
         if let Some(ifd1_off) = read_u32(tiff, next_ifd_ptr_off, le) {
             let ifd1 = ifd1_off as usize;
-            if ifd1 > 8 && ifd1 + 2 <= tiff.len() {
-                if let Some(thumb_entries) = read_u16(tiff, ifd1, le) {
-                    if thumb_entries > 0 {
+            if ifd1 > 8 && ifd1 + 2 <= tiff.len()
+                && let Some(thumb_entries) = read_u16(tiff, ifd1, le)
+                    && thumb_entries > 0 {
                         *seq += 1;
                         if !res.summary_tags.iter().any(|t| t == "EXIF THUMBNAIL") {
                             res.summary_tags.push("EXIF THUMBNAIL".to_string());
@@ -264,14 +265,12 @@ fn parse_exif_ifd(
                             removable: true,
                         });
                     }
-                }
-            }
         }
     }
 
-    if kind == "GPS" {
-        if let (Some(lat), Some(lon)) = (gps_lat, gps_lon) {
-            if lat.len() >= 3 && lon.len() >= 3 {
+    if kind == "GPS"
+        && let (Some(lat), Some(lon)) = (gps_lat, gps_lon)
+            && lat.len() >= 3 && lon.len() >= 3 {
                 let lat_deg = lat[0] + lat[1] / 60.0 + lat[2] / 3600.0;
                 let lon_deg = lon[0] + lon[1] / 60.0 + lon[2] / 3600.0;
                 let lat_r = gps_lat_ref.unwrap_or_else(|| "N".to_string());
@@ -297,8 +296,6 @@ fn parse_exif_ifd(
                     removable: true,
                 });
             }
-        }
-    }
 }
 
 fn parse_exif_tiff(
@@ -554,15 +551,12 @@ fn inspect_png(
                 let comp_flag = payload.get(nul1 + 1).copied().unwrap_or(0);
                 let comp_method = payload.get(nul1 + 2).copied().unwrap_or(0);
                 let mut text_bytes = payload;
-                if let Some(after_flags) = payload.get(nul1 + 3..) {
-                    if let Some(n2) = after_flags.iter().position(|&b| b == 0) {
-                        if let Some(after_lang) = after_flags.get(n2 + 1..) {
-                            if let Some(n3) = after_lang.iter().position(|&b| b == 0) {
+                if let Some(after_flags) = payload.get(nul1 + 3..)
+                    && let Some(n2) = after_flags.iter().position(|&b| b == 0)
+                        && let Some(after_lang) = after_flags.get(n2 + 1..)
+                            && let Some(n3) = after_lang.iter().position(|&b| b == 0) {
                                 text_bytes = after_lang.get(n3 + 1..).unwrap_or(&[]);
                             }
-                        }
-                    }
-                }
                 let decoded_buf: Vec<u8> = if comp_flag == 1 && comp_method == 0 {
                     let mut dec = ZlibDecoder::new(text_bytes).take(MAX_DECOMPRESSED_BYTES as u64);
                     let mut inflated = Vec::new();
@@ -1273,7 +1267,7 @@ pub fn scrub_image(
 
     // Purge covert RGB smuggling hidden inside fully transparent (alpha == 0) pixels
     let mut alpha_zero_wiped = 0usize;
-    for px in rgba.as_mut().chunks_exact_mut(4) {
+    for px in rgba.as_mut().as_chunks_mut::<4>().0 {
         if px[3] == 0 && (px[0] != 0 || px[1] != 0 || px[2] != 0) {
             px[0] = 0;
             px[1] = 0;
@@ -1291,11 +1285,10 @@ pub fn scrub_image(
         ));
     }
 
-    if let Some(o) = orientation {
-        if (2..=8).contains(&o) {
+    if let Some(o) = orientation
+        && (2..=8).contains(&o) {
             notes.push(format!("Baked EXIF orientation ({o}) directly into pixel matrix."));
         }
-    }
 
     if options.prnu_perturbation {
         // Fail-closed CSPRNG calibrated micro-perturbation (±2 RGB channels) to disrupt
@@ -1309,7 +1302,7 @@ pub fn scrub_image(
             seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
         ]) | 1;
         let raw = rgba.as_mut();
-        for px in raw.chunks_exact_mut(4) {
+        for px in raw.as_chunks_mut::<4>().0 {
             // Fast xorshift128+ keyed from fail-closed CSPRNG seed
             let mut s1 = state0;
             let s0 = state1;
@@ -1319,9 +1312,9 @@ pub fn scrub_image(
             s1 ^= s0 ^ (s0 >> 26);
             state1 = s1;
             let rnd = s0.wrapping_add(s1);
-            for ch in 0..3 {
+            for (ch, channel) in px.iter_mut().enumerate().take(3) {
                 let delta = ((rnd >> (ch * 8)) % 5) as i16 - 2; // [-2, +2]
-                px[ch] = (px[ch] as i16 + delta).clamp(0, 255) as u8;
+                *channel = (*channel as i16 + delta).clamp(0, 255) as u8;
             }
         }
         notes.push("Applied CSPRNG-seeded ±2 LSB calibrated pixel perturbation to disrupt PRNU sensor & perceptual-hash fingerprints.".to_string());

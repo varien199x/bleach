@@ -340,11 +340,10 @@ pub fn sanitize_filename(raw: &str, target_ext: &str) -> String {
         }
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             clean.push(ch);
-        } else if ch == ' ' || ch == '.' {
-            if !clean.ends_with('_') && !clean.is_empty() {
+        } else if (ch == ' ' || ch == '.')
+            && !clean.ends_with('_') && !clean.is_empty() {
                 clean.push('_');
             }
-        }
         if clean.len() >= 48 {
             break;
         }

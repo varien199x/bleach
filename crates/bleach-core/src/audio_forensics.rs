@@ -417,7 +417,7 @@ fn decode_id3_text(payload: &[u8]) -> String {
                 (false, body)
             };
             let u16s: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|c| {
                     if le {
                         u16::from_le_bytes([c[0], c[1]])
@@ -675,11 +675,10 @@ fn scrub_mp3(data: &[u8]) -> Result<(Vec<u8>, FileFormat, Vec<String>), BleachEr
     if end >= start + 128 && &data[end - 128..end - 125] == b"TAG" {
         end -= 128;
     }
-    if let Some((l_start, _)) = find_lyrics3_range(data, end) {
-        if l_start >= start {
+    if let Some((l_start, _)) = find_lyrics3_range(data, end)
+        && l_start >= start {
             end = l_start;
         }
-    }
     if end >= start + 32 && &data[end - 32..end - 24] == b"APETAGEX" {
         let ape_size = u32::from_le_bytes([
             data[end - 20],
@@ -1065,8 +1064,7 @@ fn inspect_mp4_boxes(
             b"mvhd" | b"tkhd" | b"mdhd" => {
                 if let Some((created, modified)) =
                     read_mp4_header_timestamps(&data[payload_start..box_end])
-                {
-                    if created > 0 || modified > 0 {
+                    && (created > 0 || modified > 0) {
                         let bname = String::from_utf8_lossy(&fourcc).to_string();
                         *seq += 1;
                         if !summary_tags.iter().any(|t| t == "MP4 TIMESTAMPS") {
@@ -1086,7 +1084,6 @@ fn inspect_mp4_boxes(
                             removable: true,
                         });
                     }
-                }
             }
             b"udta" => {
                 *seq += 1;

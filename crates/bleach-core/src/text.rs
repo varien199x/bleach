@@ -385,8 +385,8 @@ fn classify_char(ch: char, chars: &[char], idx: usize, latin_dominant: bool) -> 
     }
 
     // 7. Mixed-script Cyrillic/Greek homoglyph substitutions
-    if is_homoglyph_trap(chars, idx, latin_dominant) {
-        if let Some((latin, desc)) = confusable_to_latin(ch) {
+    if is_homoglyph_trap(chars, idx, latin_dominant)
+        && let Some((latin, desc)) = confusable_to_latin(ch) {
             return Some(ClassifiedChar {
                 kind: TextTrapKind::Homoglyph,
                 severity: Severity::Warning,
@@ -395,7 +395,6 @@ fn classify_char(ch: char, chars: &[char], idx: usize, latin_dominant: bool) -> 
                 detail: desc.to_string(),
             });
         }
-    }
 
     // 8. Non-printable ASCII/C1 control chars (excluding \n, \r, \t)
     if ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t' {
@@ -510,11 +509,10 @@ fn decode_hidden_payloads(input: &str) -> Vec<DecodedPayload> {
                     if !groups.last().map(|g| g.is_empty()).unwrap_or(true) {
                         groups.push(Vec::new());
                     }
-                } else if c == '\u{200B}' || c == '\u{200C}' {
-                    if let Some(last) = groups.last_mut() {
+                } else if (c == '\u{200B}' || c == '\u{200C}')
+                    && let Some(last) = groups.last_mut() {
                         last.push(c);
                     }
-                }
             }
             let non_empty: Vec<&Vec<char>> = groups
                 .iter()
@@ -580,7 +578,7 @@ fn decode_hidden_payloads(input: &str) -> Vec<DecodedPayload> {
                     continue;
                 }
                 let mut bytes_msb = Vec::with_capacity(bits.len() / 8);
-                for chunk in bits.chunks_exact(8) {
+                for chunk in bits.as_chunks::<8>().0 {
                     let mut b = 0u8;
                     for &bit in chunk {
                         b = (b << 1) | bit;
@@ -600,7 +598,7 @@ fn decode_hidden_payloads(input: &str) -> Vec<DecodedPayload> {
                     break;
                 }
                 let mut bytes_7 = Vec::with_capacity(bits.len() / 7);
-                for chunk in bits.chunks_exact(7) {
+                for chunk in bits.as_chunks::<7>().0 {
                     let mut b = 0u8;
                     for &bit in chunk {
                         b = (b << 1) | bit;
@@ -636,7 +634,7 @@ fn decode_hidden_payloads(input: &str) -> Vec<DecodedPayload> {
                 .collect();
             if crumbs.len() >= 8 {
                 let mut bytes = Vec::with_capacity(crumbs.len() / 4);
-                for chunk in crumbs.chunks_exact(4) {
+                for chunk in crumbs.as_chunks::<4>().0 {
                     bytes.push((chunk[0] << 6) | (chunk[1] << 4) | (chunk[2] << 2) | chunk[3]);
                 }
                 if let Some(decoded) = is_printable_utf8_payload(&bytes) {
@@ -660,11 +658,10 @@ pub fn encode_unicode_tag_watermark(payload: &str) -> String {
     let mut out = String::new();
     out.push('\u{E0001}');
     for b in payload.bytes() {
-        if (0x20..=0x7E).contains(&b) {
-            if let Some(ch) = char::from_u32(0xE0000 + b as u32) {
+        if (0x20..=0x7E).contains(&b)
+            && let Some(ch) = char::from_u32(0xE0000 + b as u32) {
                 out.push(ch);
             }
-        }
     }
     out.push('\u{E007F}');
     out
@@ -717,9 +714,9 @@ pub fn inspect_and_scrub_text(input: &str) -> Result<TextReport, BleachError> {
         let ch_len = ch.len_utf8();
 
         // Check for NFD decomposed combining mark canary (e.g. 'e' + U+0301 -> canonical NFC 'é')
-        if (0x0300..=0x036F).contains(&(ch as u32)) {
-            if let Some(prev) = sterile.chars().last() {
-                if let Some(composed) = compose_latin_nfc(prev, ch) {
+        if (0x0300..=0x036F).contains(&(ch as u32))
+            && let Some(prev) = sterile.chars().last()
+                && let Some(composed) = compose_latin_nfc(prev, ch) {
                     sterile.pop();
                     sterile.push(composed);
                     if !plain_buf.is_empty() {
@@ -764,8 +761,6 @@ pub fn inspect_and_scrub_text(input: &str) -> Result<TextReport, BleachError> {
                     byte_offset += ch_len;
                     continue;
                 }
-            }
-        }
 
         if let Some(classified) = classify_char(ch, &chars, idx, latin_dominant) {
             if !plain_buf.is_empty() {
