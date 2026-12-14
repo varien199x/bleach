@@ -318,13 +318,35 @@ fn parse_indirect_objects(data: &[u8]) -> Vec<PdfObject> {
     objects
 }
 
+/// Resolve stream `/Length` either directly or via a one-hop indirect reference (`N G R`)
+/// looked up in the pre-parsed top-level object map.
+fn resolve_stream_length(
+    dict_slice: &[u8],
+    obj_map: &BTreeMap<u32, PdfObject>,
+) -> Option<usize> {
+    let lpos = find_pdf_key(dict_slice, b"/Length")?;
+    if let Some(direct) = parse_direct_u64_after(dict_slice, lpos + 7) {
+        return Some(direct);
+    }
+    let ref_num = extract_indirect_ref(dict_slice, lpos + 7)?;
+    let len_obj = obj_map.get(&ref_num)?;
+    let trimmed = std::str::from_utf8(&len_obj.body).ok()?.trim();
+    trimmed.parse::<usize>().ok()
+}
+
 /// Structurally locate real top-level `%%EOF` markers by skipping over binary
-/// `stream ... endstream` payloads (using `/Length` when valid) so `%%EOF` bytes inside
-/// compressed streams cannot inflate incremental revision counts.
-fn find_structural_eof_markers(data: &[u8]) -> Vec<usize> {
+/// `stream ... endstream` payloads (resolving both direct and one-hop indirect `/Length`)
+/// so `%%EOF` bytes inside compressed streams cannot inflate incremental revision counts.
+/// Returns `(eof_offsets, malformed_nesting)`.
+fn find_structural_eof_markers(
+    data: &[u8],
+    obj_map: &BTreeMap<u32, PdfObject>,
+) -> (Vec<usize>, bool) {
     let mut hits = Vec::new();
+    let mut malformed_nesting = false;
     let mut pos = 0usize;
     while pos < data.len() && hits.len() < 128 {
+        let prev_pos = pos;
         let next_eof = find_bytes(&data[pos..], b"%%EOF");
         let next_stream = find_bytes(&data[pos..], b"stream");
 
@@ -332,7 +354,9 @@ fn find_structural_eof_markers(data: &[u8]) -> Vec<usize> {
             (None, _) => break,
             (Some(e_rel), Some(s_rel)) if s_rel < e_rel => {
                 let s_abs = pos + s_rel;
-                let prev_ok = s_abs == 0 || is_pdf_delim(data[s_abs - 1]);
+                // Require strict preceding delimiter (LF/CR/SP/>) — rejects `endstream` suffix match!
+                let prev_ok = s_abs == 0
+                    || matches!(data[s_abs - 1], b'\n' | b'\r' | b' ' | b'>');
                 let after = s_abs + 6;
                 let nl_start = if data.get(after) == Some(&b'\r') && data.get(after + 1) == Some(&b'\n') {
                     Some(after + 2)
@@ -341,20 +365,35 @@ fn find_structural_eof_markers(data: &[u8]) -> Vec<usize> {
                 } else {
                     None
                 };
-                if prev_ok && let Some(stream_start) = nl_start {
-                    let dict_lookback = s_abs.saturating_sub(512);
-                    let dict_slice = &data[dict_lookback..s_abs];
-                    let search_from = find_pdf_key(dict_slice, b"/Length")
-                        .and_then(|lpos| parse_direct_u64_after(dict_slice, lpos + 7))
+                let dict_lookback = s_abs.saturating_sub(512);
+                let dict_slice = &data[dict_lookback..s_abs];
+                let looks_like_stream_dict = find_pdf_key(dict_slice, b"/Length").is_some()
+                    || find_pdf_key(dict_slice, b"/Filter").is_some();
+
+                if prev_ok
+                    && looks_like_stream_dict
+                    && let Some(stream_start) = nl_start
+                {
+                    let resolved_end = resolve_stream_length(dict_slice, obj_map)
                         .and_then(|len| stream_start.checked_add(len))
-                        .filter(|&end| end <= data.len())
-                        .unwrap_or(stream_start);
+                        .filter(|&end| end <= data.len());
+                    let search_from = resolved_end.unwrap_or(stream_start);
                     if let Some(es_rel) = find_bytes(&data[search_from..], b"endstream") {
-                        pos = search_from + es_rel + 9;
-                        continue;
+                        let candidate = search_from + es_rel + 9;
+                        if candidate > pos {
+                            pos = candidate;
+                        } else {
+                            malformed_nesting = true;
+                            break;
+                        }
+                    } else {
+                        malformed_nesting = true;
+                        break;
                     }
+                } else {
+                    // Non-stream match: advance by at least 1 byte past candidate
+                    pos = s_abs + 1;
                 }
-                pos = after.min(data.len());
             }
             (Some(e_rel), _) => {
                 let e_abs = pos + e_rel;
@@ -362,8 +401,16 @@ fn find_structural_eof_markers(data: &[u8]) -> Vec<usize> {
                 pos = e_abs + 5;
             }
         }
+        debug_assert!(
+            pos > prev_pos,
+            "find_structural_eof_markers must make strict monotonic progress"
+        );
+        if pos <= prev_pos {
+            malformed_nesting = true;
+            break;
+        }
     }
-    hits
+    (hits, malformed_nesting)
 }
 
 fn extract_stream_bytes(body: &[u8], budget: &mut DecompressBudget) -> Option<Vec<u8>> {
@@ -501,9 +548,31 @@ pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
         });
     }
 
+    // Pre-parse top-level indirect objects once so structural %%EOF scanning can resolve
+    // one-hop indirect /Length N G R references without re-scanning the PDF.
+    let top_objects = parse_indirect_objects(data);
+    let mut top_obj_map: BTreeMap<u32, PdfObject> = BTreeMap::new();
+    for obj in &top_objects {
+        top_obj_map.insert(obj.num, obj.clone());
+    }
+
     // 1. Structural Incremental Revision Detection (lexer-aware %%EOF skipping stream payloads)
-    let eof_offsets = find_structural_eof_markers(data);
+    let (eof_offsets, malformed_nesting) = find_structural_eof_markers(data, &top_obj_map);
     let mut budget = DecompressBudget::default();
+    if malformed_nesting {
+        seq += 1;
+        findings.push(Finding {
+            id: format!("pdf-{seq:04}"),
+            category: "CONTAINER".to_string(),
+            title: "Malformed Stream Nesting Detected".to_string(),
+            detail: "malformed stream nesting; revision count may be approximate".to_string(),
+            severity: Severity::Info,
+            offset: 0,
+            length: data.len().min(64),
+            hex_excerpt: hex_excerpt(data, 0, 24),
+            removable: true,
+        });
+    }
     if eof_offsets.len() > 1 {
         seq += 1;
         summary_tags.push(format!("{} REVISIONS", eof_offsets.len()));
@@ -577,8 +646,7 @@ pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
         });
     }
 
-    // 4. Parse top-level indirect objects + unpack PDF 1.5+ /ObjStm streams
-    let top_objects = parse_indirect_objects(data);
+    // 4. Unpack PDF 1.5+ /ObjStm streams from pre-parsed top-level objects
     let mut objects = Vec::with_capacity(top_objects.len());
     for obj in top_objects {
         let unpacked = unpack_objstm_objects(&obj, &mut budget);

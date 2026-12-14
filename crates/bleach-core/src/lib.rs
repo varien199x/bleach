@@ -3,17 +3,38 @@ pub mod demo;
 pub mod image_forensics;
 pub mod ooxml_forensics;
 pub mod pdf_forensics;
+pub mod receipt;
 pub mod text;
+
+pub use receipt::{
+    BATCH_RECEIPT_SCHEMA_V2, BatchReceiptBundle, RECEIPT_SCHEMA_V2, ReceiptPayload,
+    ReceiptSignature, ReceiptVerification, ScrubReceipt, SkippedEntry, build_commit_str,
+    compute_batch_manifest_sha256, parse_ed25519_secret_key, sign_receipt, verify_receipt_json,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use thiserror::Error;
 
+#[cfg(not(fuzzing))]
 pub const MAX_FILE_BYTES: usize = 100 * 1024 * 1024; // 100 MiB hard cap
+#[cfg(fuzzing)]
+pub const MAX_FILE_BYTES: usize = 512 * 1024; // 512 KiB fuzzing cap
+
 pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap
 pub const MAX_IMAGE_PIXELS: u64 = 48_000_000; // 48 MP decompression-bomb cap
+
+#[cfg(not(fuzzing))]
 pub const MAX_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024; // 8 MiB global cumulative inflate budget
+#[cfg(fuzzing)]
+pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024; // 64 KiB fuzzing inflate budget
+
+#[cfg(not(fuzzing))]
+pub const MAX_OOXML_ENTRY_INFLATED_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per-entry cap (further bounded by global budget)
+#[cfg(fuzzing)]
+pub const MAX_OOXML_ENTRY_INFLATED_BYTES: usize = 64 * 1024;
+
 pub const MAX_FINDINGS: usize = 2_000;
 
 /// Global cumulative decompression budget shared across all streams/chunks in a single file
@@ -39,7 +60,7 @@ impl DecompressBudget {
         self.remaining
     }
 
-    /// Incrementally read from a compressed decoder up to `min(stream_cap, self.remaining)`.
+    /// Incrementally read from a compressed decoder up to `min(stream_cap, self.remaining)` (soft cap).
     pub fn read_bounded<R: Read>(&mut self, reader: R, stream_cap: usize) -> Vec<u8> {
         let cap = stream_cap.min(self.remaining);
         if cap == 0 {
@@ -51,6 +72,50 @@ impl DecompressBudget {
         self.remaining = self.remaining.saturating_sub(out.len());
         out
     }
+
+    /// Strictly read from a compressed decoder, failing closed with `BleachError::DecompressionLimit`
+    /// if the stream expands past `min(entry_cap, self.remaining)` — never silent truncation, never panic.
+    pub fn read_strict<R: Read>(
+        &mut self,
+        reader: R,
+        entry_cap: usize,
+        context: &str,
+    ) -> Result<Vec<u8>, BleachError> {
+        let cap = entry_cap.min(self.remaining);
+        let mut out = Vec::new();
+        let mut limited = reader.take((cap as u64).saturating_add(1));
+        limited
+            .read_to_end(&mut out)
+            .map_err(|e| BleachError::MalformedContainer(format!("inflate error on {context}: {e}")))?;
+        if out.len() > cap {
+            self.remaining = 0;
+            return Err(BleachError::DecompressionLimit {
+                limit: cap,
+                context: context.to_string(),
+            });
+        }
+        self.remaining = self.remaining.saturating_sub(out.len());
+        Ok(out)
+    }
+
+    /// Charge stored (uncompressed) entry bytes against the same per-entry and cumulative budgets.
+    pub fn consume_stored(
+        &mut self,
+        bytes: &[u8],
+        entry_cap: usize,
+        context: &str,
+    ) -> Result<Vec<u8>, BleachError> {
+        let cap = entry_cap.min(self.remaining);
+        if bytes.len() > cap {
+            self.remaining = 0;
+            return Err(BleachError::DecompressionLimit {
+                limit: cap,
+                context: context.to_string(),
+            });
+        }
+        self.remaining = self.remaining.saturating_sub(bytes.len());
+        Ok(bytes.to_vec())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -59,6 +124,10 @@ pub enum BleachError {
     EmptyInput,
     #[error("input exceeds safety limit of {limit} bytes (got {actual})")]
     InputTooLarge { actual: usize, limit: usize },
+    #[error("decompression limit of {limit} bytes exceeded ({context})")]
+    DecompressionLimit { limit: usize, context: String },
+    #[error("ZIP entry count {actual} exceeds safety limit of {limit}")]
+    ZipEntryLimit { actual: usize, limit: usize },
     #[error("unsupported or unrecognized file format")]
     UnsupportedFormat,
     #[error("unsupported format ({0}) — nothing was sanitized or exported")]
@@ -218,31 +287,17 @@ pub struct FileReport {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct ScrubOptions {
     /// For images: apply subtle calibrated CSPRNG perturbation to disrupt PRNU sensor & perceptual-hash tracking.
+    #[serde(default)]
     pub prnu_perturbation: bool,
     /// For images: output JPEG instead of PNG (defaults to original format or PNG for lossless/WebP/TIFF).
+    #[serde(default)]
     pub prefer_jpeg: bool,
+    /// For images: force deterministic JPEG quality 92 instead of CSPRNG-jittered quality (85–97).
+    #[serde(default)]
+    pub uniform_encoder: bool,
     /// For PDFs: nuclear flatten (synthesizes minimal single-revision PDF stripping all fonts/scripts/history).
+    #[serde(default)]
     pub pdf_nuclear_flatten: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScrubReceipt {
-    pub schema: String,
-    pub tool: String,
-    pub tool_version: String,
-    pub input_format: FileFormat,
-    pub output_format: FileFormat,
-    pub input_bytes: usize,
-    pub output_bytes: usize,
-    pub input_sha256: String,
-    pub output_sha256: String,
-    pub detected_findings: usize,
-    pub removed_findings: usize,
-    pub surviving_findings: usize,
-    pub total_post_scrub_findings: usize,
-    pub verified_clean: bool,
-    pub options: ScrubOptions,
-    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -599,6 +654,15 @@ pub fn scrub_file(
     data: &[u8],
     options: ScrubOptions,
 ) -> Result<(Vec<u8>, ScrubResult), BleachError> {
+    scrub_file_with_key(data, options, None, None)
+}
+
+pub fn scrub_file_with_key(
+    data: &[u8],
+    options: ScrubOptions,
+    receipt_secret_key: Option<[u8; 32]>,
+    output_filename: Option<String>,
+) -> Result<(Vec<u8>, ScrubResult), BleachError> {
     if data.is_empty() {
         return Err(BleachError::EmptyInput);
     }
@@ -632,10 +696,11 @@ pub fn scrub_file(
     let removed_findings = before_removable.saturating_sub(after_removable);
     let verified_clean = after_removable == 0 && total_post_scrub_findings == 0;
 
-    let receipt = ScrubReceipt {
-        schema: "bleach.receipt.v1".to_string(),
+    let payload = ReceiptPayload {
+        schema: RECEIPT_SCHEMA_V2.to_string(),
         tool: "BLEACH".to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_commit: build_commit_str(),
         input_format: before.format,
         output_format: out_format,
         input_bytes: data.len(),
@@ -648,8 +713,10 @@ pub fn scrub_file(
         total_post_scrub_findings,
         verified_clean,
         options,
+        output_filename,
         notes: notes.clone(),
     };
+    let receipt = sign_receipt(payload, receipt_secret_key)?;
 
     let result = ScrubResult {
         output_format: out_format,

@@ -1,0 +1,58 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R /OpenAction 7 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [8 0 R] >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /XKCDZQ+Helvetica >>
+endobj
+5 0 obj
+<< /Length 178 >>
+stream
+BT
+/F1 12 Tf
+54 720 Td
+(CONFIDENTIAL MEMO - SANITIZED COPY TARGET) Tj
+0 -18 Td
+(This sample PDF embeds 2 incremental revisions, XMP, JS, URI beacon, and font subset tags.) Tj
+ET
+
+endstream
+endobj
+6 0 obj
+<< /Type /Metadata /Subtype /XML /Length 201 >>
+stream
+<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description dc:creator="Marcus Chen" xmp:CreatorTool="Acrobat Pro 26.1"/></rdf:RDF></x:xmpmeta>
+endstream
+endobj
+7 0 obj
+<< /S /JavaScript /JS (app.alert('Beacon triggered');) >>
+endobj
+8 0 obj
+<< /Type /Annot /Subtype /Link /Rect [54 680 300 700] /A << /S /URI /URI (https://beacon.example.invalid/open?doc=9941) >> >>
+endobj
+9 0 obj
+<< /Author (Marcus Chen) /Creator (Internal Legal Suite 9.1) /Producer (GhostPDF Engine 10.2) /CreationDate (D:20261214091500Z) >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+trailer
+<< /Size 10 /Root 1 0 R /Info 9 0 R /ID [<a1b2c3d4e5f60718> <9988776655443322>] >>
+startxref
+0
+%%EOF
+9 0 obj
+<< /Author (Marcus Chen) /Creator (Internal Legal Suite 9.1) /Producer (GhostPDF Engine 10.2) /ModDate (D:20261214102200Z) >>
+endobj
+trailer
+<< /Size 10 /Root 1 0 R /Info 9 0 R /ID [<a1b2c3d4e5f60718> <1122334455667788>] >>
+startxref
+0
+%%EOF
+HIDDEN-PDF-TRAILER-CANARY:REV2

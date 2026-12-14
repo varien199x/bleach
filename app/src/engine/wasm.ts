@@ -10,6 +10,7 @@ import {
   inspect_text_json,
   sanitize_filename_wasm,
   scrub_file_wasm,
+  verify_receipt_json_wasm,
 } from '../wasm/bleach_wasm.js';
 import { BLEACH_WASM_BASE64 } from '../wasm/wasm_bytes';
 
@@ -99,13 +100,23 @@ export interface FileReport {
 export interface ScrubOptions {
   prnu_perturbation: boolean;
   prefer_jpeg: boolean;
+  uniform_encoder?: boolean;
   pdf_nuclear_flatten: boolean;
+}
+
+export interface ReceiptSignature {
+  alg: string;
+  key_id: string;
+  public_key_b64: string;
+  key_mode: string;
+  sig: string;
 }
 
 export interface ScrubReceipt {
   schema: string;
   tool: string;
   tool_version: string;
+  build_commit: string;
   input_format: FileFormat;
   output_format: FileFormat;
   input_bytes: number;
@@ -118,7 +129,18 @@ export interface ScrubReceipt {
   total_post_scrub_findings: number;
   verified_clean: boolean;
   options: ScrubOptions;
+  output_filename?: string;
   notes: string[];
+  signature: ReceiptSignature;
+}
+
+export interface ReceiptVerification {
+  valid: boolean;
+  key_id: string;
+  key_mode: string;
+  schema: string;
+  canonical_sha256: string;
+  reason: string;
 }
 
 export interface ScrubResult {
@@ -255,6 +277,14 @@ export function scrubFileWasm(
 export function sanitizeFilenameWasm(raw: string, ext: string): string {
   ensureWasmReady();
   return sanitize_filename_wasm(raw, ext);
+}
+
+export function verifyReceiptJsonWasm(
+  receiptJson: string,
+  expectedPubkeyB64?: string,
+): ReceiptVerification {
+  ensureWasmReady();
+  return JSON.parse(verify_receipt_json_wasm(receiptJson, expectedPubkeyB64)) as ReceiptVerification;
 }
 
 export function generateDemoTextWasm(): string {

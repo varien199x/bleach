@@ -1362,18 +1362,24 @@ pub fn scrub_image(
     let mut out = Vec::new();
     match output_format {
         FileFormat::Jpeg => {
-            // Randomize JPEG quality in [89..=95] via fail-closed CSPRNG so BLEACH exports
-            // do not carry a single constant quantization-table fingerprint.
-            let mut q_rand = [0u8; 1];
-            fill_csprng(&mut q_rand)?;
-            let quality = 89 + (q_rand[0] % 7);
+            let quality = if options.uniform_encoder {
+                notes.push("Re-encoded JPEG with deterministic quality (92) (--uniform-encoder).".to_string());
+                92u8
+            } else {
+                // Randomize JPEG quality across 13 buckets [85..=97] via fail-closed CSPRNG
+                // to widen encoder-fingerprint variance across exports.
+                let mut q_rand = [0u8; 1];
+                fill_csprng(&mut q_rand)?;
+                let q = 85 + (q_rand[0] % 13);
+                notes.push(format!(
+                    "Re-encoded JPEG with CSPRNG-jittered quality ({q}) to reduce uniform encoder fingerprinting."
+                ));
+                q
+            };
             let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
             let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
             enc.encode(rgb.as_raw(), w, h, ColorType::Rgb8.into())
                 .map_err(|e| BleachError::EncodeError(e.to_string()))?;
-            notes.push(format!(
-                "Re-encoded JPEG with CSPRNG-jittered quality ({quality}) to prevent uniform encoder fingerprinting."
-            ));
         }
         _ => {
             let enc = PngEncoder::new_with_quality(

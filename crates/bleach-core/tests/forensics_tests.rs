@@ -5,8 +5,10 @@ use bleach_core::demo::{
 use bleach_core::text::{
     encode_unicode_tag_watermark, encode_zero_width_binary, inspect_and_scrub_text,
 };
+use bleach_core::receipt::canonical_payload_bytes;
 use bleach_core::{
-    BleachError, FileFormat, ScrubOptions, inspect_file, sanitize_filename, scrub_file,
+    BleachError, FileFormat, ScrubOptions, compute_batch_manifest_sha256, inspect_file,
+    sanitize_filename, scrub_file, scrub_file_with_key, verify_receipt_json,
 };
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -144,6 +146,7 @@ fn image_demo_jpeg_exposes_gps_serial_xmp_c2pa_trailing_and_scrubs_clean() {
                 prnu_perturbation: prnu,
                 prefer_jpeg: false,
                 pdf_nuclear_flatten: false,
+                uniform_encoder: false,
             },
         )
         .expect("scrub demo jpeg");
@@ -627,8 +630,9 @@ fn ooxml_docx_exposes_tracked_deletions_props_comments_and_scrubs_clean() {
     assert!(res.verified_clean, "scrubbed docx must verify clean");
     assert_eq!(res.surviving_findings, 0);
     assert_eq!(res.total_post_scrub_findings, 0);
-    assert_eq!(res.receipt.schema, "bleach.receipt.v1");
-    assert!(res.receipt.verified_clean);
+    assert_eq!(res.receipt.payload.schema, "bleach.receipt.v2");
+    assert!(res.receipt.payload.verified_clean);
+    assert_eq!(res.receipt.signature.alg, "Ed25519");
     assert!(!sterile.windows(8).any(|w| w == b"AGENT-44"));
     assert!(!sterile.windows(13).any(|w| w == b"Jordan Rivera"));
 }
@@ -664,4 +668,467 @@ fn tiff_image_scrub_and_unsupported_format_loud_refusal_and_os_reserved_filename
     assert_eq!(sanitize_filename("nul.pdf", "pdf"), "file-bleach.pdf");
     assert_eq!(sanitize_filename("COM1.png", "png"), "file-bleach.png");
     assert_eq!(sanitize_filename("LPT9.docx", "docx"), "file-bleach.docx");
+}
+
+fn build_raw_zip(entries: &[(&str, u16, &[u8], u32, u32)]) -> Vec<u8> {
+    // entries: (name, method, payload_bytes, declared_uncomp_size, crc32)
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, method, payload, uncomp_size, crc) in entries {
+        let local_off = out.len() as u32;
+        let nb = name.as_bytes();
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x0021u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(payload);
+
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0x0021u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&uncomp_size.to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&local_off.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+    let cd_off = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn raw_deflate(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn test_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[test]
+fn docx_zip_bomb_entry_hits_per_entry_cap() {
+    // Craft a lying-header DOCX whose deflate stream actually expands to ~64 MiB of zeros
+    let ct = b"<Types/>";
+    let doc = b"<w:document><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>";
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), Compression::best());
+    let zero_chunk = [0u8; 64 * 1024];
+    for _ in 0..1024 {
+        enc.write_all(&zero_chunk).unwrap();
+    }
+    let bomb_deflate = enc.finish().unwrap();
+
+    // Lie in header (declare 128 bytes uncompressed) so DecompressBudget::read_strict catches actual inflate!
+    let docx = build_raw_zip(&[
+        ("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)),
+        ("word/document.xml", 0, doc, doc.len() as u32, test_crc32(doc)),
+        ("word/media/bomb.bin", 8, &bomb_deflate, 128, 0),
+    ]);
+
+    let start = std::time::Instant::now();
+    let res = inspect_file(&docx);
+    assert!(
+        start.elapsed().as_millis() < 2000,
+        "zip bomb must fail fast (<2s), took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(res, Err(BleachError::DecompressionLimit { .. })),
+        "expected BleachError::DecompressionLimit, got {res:?}"
+    );
+}
+
+#[test]
+fn docx_many_entries_hits_entry_count_cap() {
+    let ct = b"<Types/>";
+    let doc = b"<w:document/>";
+    let names: Vec<String> = (0..4_998).map(|i| format!("word/e{i:04}.txt")).collect();
+    let mut entries: Vec<(&str, u16, &[u8], u32, u32)> = Vec::with_capacity(5_000);
+    entries.push(("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)));
+    entries.push(("word/document.xml", 0, doc, doc.len() as u32, test_crc32(doc)));
+    for name in &names {
+        entries.push((name.as_str(), 0, b"x", 1, test_crc32(b"x")));
+    }
+    let docx = build_raw_zip(&entries);
+    let res = inspect_file(&docx);
+    assert!(
+        matches!(res, Err(BleachError::ZipEntryLimit { actual: 5000, .. })),
+        "expected ZipEntryLimit, got {res:?}"
+    );
+}
+
+#[test]
+fn docx_cumulative_budget_shared_with_other_parsers() {
+    let ct = b"<Types/>";
+    let doc = b"<w:document><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>";
+    // Build 4 entries of ~1.95 MiB each = ~7.8 MiB cumulative (< 8 MiB global cap) -> MUST PASS
+    let chunk_ok = vec![b'A'; 1_950 * 1024];
+    let z_ok = raw_deflate(&chunk_ok);
+    let crc_ok = test_crc32(&chunk_ok);
+    let docx_ok = build_raw_zip(&[
+        ("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)),
+        ("word/document.xml", 0, doc, doc.len() as u32, test_crc32(doc)),
+        ("word/p1.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+        ("word/p2.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+        ("word/p3.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+        ("word/p4.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+    ]);
+    assert!(
+        inspect_file(&docx_ok).is_ok(),
+        "7.8 MiB cumulative DOCX should pass under 8 MiB budget"
+    );
+
+    // Bump to 5 entries = ~9.75 MiB (> 8 MiB global cap) -> MUST FAIL with DecompressionLimit
+    let docx_over = build_raw_zip(&[
+        ("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)),
+        ("word/document.xml", 0, doc, doc.len() as u32, test_crc32(doc)),
+        ("word/p1.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+        ("word/p2.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+        ("word/p3.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+        ("word/p4.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+        ("word/p5.txt", 8, &z_ok, chunk_ok.len() as u32, crc_ok),
+    ]);
+    assert!(
+        matches!(inspect_file(&docx_over), Err(BleachError::DecompressionLimit { .. })),
+        "cumulative >8 MiB DOCX must hit global DecompressionLimit"
+    );
+
+    // Confirm budget resets cleanly on subsequent invocation!
+    assert!(inspect_file(&docx_ok).is_ok(), "budget must reset per call");
+}
+
+#[test]
+fn docx_billion_laughs_entity_storm_is_safe() {
+    let ct = b"<Types/>";
+    let doc = concat!(
+        r#"<?xml version="1.0"?>"#,
+        r#"<!DOCTYPE lolz ["#,
+        r#"<!ENTITY lol "lol">"#,
+        r#"<!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">"#,
+        r#"<!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">"#,
+        r#"<!ENTITY lol4 "&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;">"#,
+        r#"<!ENTITY lol5 "&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;&lol4;">"#,
+        r#"<!ENTITY lol6 "&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;&lol5;">"#,
+        r#"<!ENTITY lol7 "&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;&lol6;">"#,
+        r#"<!ENTITY lol8 "&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;&lol7;">"#,
+        r#"<!ENTITY lol9 "&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;&lol8;">"#,
+        r#"]>"#,
+        r#"<w:document><w:body><w:p><w:del><w:r><w:delText>&lol9;</w:delText></w:r></w:del><w:r><w:t>Safe body</w:t></w:r></w:p></w:body></w:document>"#,
+    )
+    .as_bytes();
+    let docx = build_raw_zip(&[
+        ("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)),
+        ("word/document.xml", 0, doc, doc.len() as u32, test_crc32(doc)),
+    ]);
+
+    let start = std::time::Instant::now();
+    let rep = inspect_file(&docx).expect("inspect billion laughs docx");
+    assert!(start.elapsed().as_millis() < 2000);
+    assert!(rep.findings.iter().any(|f| f.title.contains("DOCTYPE")));
+    assert!(
+        rep.decoded_payloads
+            .iter()
+            .any(|p| p.decoded_text == "&lol9;"),
+        "entity must remain literal unexpanded &lol9;, got {:?}",
+        rep.decoded_payloads
+    );
+    let (_, res) = scrub_file(&docx, ScrubOptions::default()).expect("scrub billion laughs docx");
+    assert!(res.verified_clean);
+}
+
+#[test]
+fn docx_external_entity_reference_does_not_fetch() {
+    let ct = b"<Types/>";
+    let doc = concat!(
+        r#"<?xml version="1.0"?>"#,
+        r#"<!DOCTYPE foo ["#,
+        r#"<!ENTITY xxe1 SYSTEM "http://127.0.0.1:9/exfil">"#,
+        r#"<!ENTITY xxe2 SYSTEM "file:///etc/passwd">"#,
+        r#"]>"#,
+        r#"<w:document><w:body><w:p><w:del><w:r><w:delText>&xxe1; &xxe2;</w:delText></w:r></w:del></w:p></w:body></w:document>"#,
+    )
+    .as_bytes();
+    let docx = build_raw_zip(&[
+        ("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)),
+        ("word/document.xml", 0, doc, doc.len() as u32, test_crc32(doc)),
+    ]);
+
+    let rep = inspect_file(&docx).expect("inspect xxe docx");
+    assert!(
+        rep.decoded_payloads
+            .iter()
+            .any(|p| p.decoded_text.contains("&xxe1;") && p.decoded_text.contains("&xxe2;"))
+    );
+    let (_, res) = scrub_file(&docx, ScrubOptions::default()).expect("scrub xxe docx");
+    assert!(res.verified_clean);
+}
+
+#[test]
+fn vba_bin_with_cyclic_directory_chain_terminates() {
+    let ct = b"<Types/>";
+    let doc = b"<w:document><w:body><w:p><w:r><w:t>Macro doc</w:t></w:r></w:p></w:body></w:document>";
+    // Fake CFB header (D0 CF 11 E0 A1 B1 1A E1) with self-referencing FAT cycle bytes + ASCII macro run
+    let mut vba = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    vba.extend_from_slice(&[0x00u8; 40]);
+    for _ in 0..16 {
+        vba.extend_from_slice(&0u32.to_le_bytes()); // self-referencing sector 0 cycle
+    }
+    vba.extend_from_slice(b"Sub AutoOpen_LeakBeacon() Shell(\"cmd\") End Sub");
+
+    let docx = build_raw_zip(&[
+        ("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)),
+        ("word/document.xml", 0, doc, doc.len() as u32, test_crc32(doc)),
+        ("word/vbaProject.bin", 0, &vba, vba.len() as u32, test_crc32(&vba)),
+    ]);
+
+    let start = std::time::Instant::now();
+    let rep = inspect_file(&docx).expect("inspect cyclic vba docx");
+    assert!(start.elapsed().as_millis() < 500);
+    let vba_finding = rep
+        .findings
+        .iter()
+        .find(|f| f.title.contains("VBA"))
+        .expect("VBA finding required");
+    assert!(vba_finding.detail.contains("AutoOpen_LeakBeacon"));
+    assert!(vba_finding.detail.contains("not CFB-parsed"));
+
+    let (sterile, res) = scrub_file(&docx, ScrubOptions::default()).expect("scrub vba docx");
+    assert!(res.verified_clean);
+    assert!(!sterile.windows(14).any(|w| w == b"vbaProject.bin"));
+    assert!(!sterile.windows(19).any(|w| w == b"AutoOpen_LeakBeacon"));
+}
+
+#[test]
+fn receipt_v2_sign_verify_and_tamper_detection() {
+    let raw = generate_demo_image();
+    let (_, res) = scrub_file(&raw, ScrubOptions::default()).expect("scrub demo image");
+    assert_eq!(res.receipt.payload.schema, "bleach.receipt.v2");
+    assert_eq!(res.receipt.signature.alg, "Ed25519");
+    assert_eq!(res.receipt.signature.key_mode, "ephemeral");
+    assert!(!res.receipt.payload.build_commit.is_empty());
+
+    let receipt_json = serde_json::to_string_pretty(&res.receipt).expect("serialize receipt");
+    let ok = verify_receipt_json(&receipt_json, None);
+    assert!(ok.valid, "ephemeral receipt must verify: {:?}", ok);
+
+    // Pinned public key match succeeds, wrong pinned key fails
+    assert!(verify_receipt_json(&receipt_json, Some(&res.receipt.signature.public_key_b64)).valid);
+    assert!(!verify_receipt_json(&receipt_json, Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")).valid);
+
+    // Tamper 1 byte of output_sha256 -> verify MUST fail
+    let mut tampered = res.receipt.clone();
+    let mut sha = tampered.payload.output_sha256.clone();
+    let flipped = if sha.starts_with('0') { '1' } else { '0' };
+    sha.replace_range(0..1, &flipped.to_string());
+    tampered.payload.output_sha256 = sha;
+    let tampered_json = serde_json::to_string_pretty(&tampered).expect("serialize tampered");
+    let bad = verify_receipt_json(&tampered_json, None);
+    assert!(!bad.valid, "tampered output_sha256 must fail signature verification");
+    assert!(bad.reason.contains("Ed25519 signature mismatch"));
+}
+
+#[test]
+fn receipt_v2_canonicalization_stability_and_configured_key() {
+    let raw = generate_demo_docx();
+    let seed = [0x42u8; 32];
+    let (_, res1) = scrub_file_with_key(
+        &raw,
+        ScrubOptions {
+            uniform_encoder: true,
+            ..ScrubOptions::default()
+        },
+        Some(seed),
+        None,
+    )
+    .expect("scrub 1");
+    let (_, res2) = scrub_file_with_key(
+        &raw,
+        ScrubOptions {
+            uniform_encoder: true,
+            ..ScrubOptions::default()
+        },
+        Some(seed),
+        None,
+    )
+    .expect("scrub 2");
+
+    let c1 = canonical_payload_bytes(&res1.receipt.payload).expect("canon 1");
+    let c2 = canonical_payload_bytes(&res2.receipt.payload).expect("canon 2");
+    assert_eq!(c1, c2, "canonical payload bytes must be 100% deterministic");
+    assert_eq!(res1.receipt.signature.key_mode, "configured");
+    assert_eq!(res1.receipt.signature.sig, res2.receipt.signature.sig);
+
+    let m1 = compute_batch_manifest_sha256(std::slice::from_ref(&res1.receipt)).expect("manifest 1");
+    let m2 = compute_batch_manifest_sha256(std::slice::from_ref(&res2.receipt)).expect("manifest 2");
+    assert_eq!(m1, m2);
+    assert_eq!(m1.len(), 64);
+}
+
+#[test]
+fn pdf_indirect_length_nested_endstream_counts_correctly() {
+    // 2-revision PDF where revision 2 contains a stream with indirect `/Length 6 0 R`
+    // and literal `endstream\n%%EOF\n` embedded inside the stream payload!
+    let inner_payload = b"prefix endstream\n%%EOF\n%%EOF\n suffix";
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(
+        b"%PDF-1.7\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n\
+xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n\
+trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n180\n%%EOF\n",
+    );
+    // Revision 2: object 5 has indirect /Length 6 0 R, object 6 holds the exact byte length
+    pdf.extend_from_slice(b"5 0 obj\n<< /Length 6 0 R >>\nstream\n");
+    pdf.extend_from_slice(inner_payload);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(format!("6 0 obj\n{}\nendobj\n", inner_payload.len()).as_bytes());
+    pdf.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n320\n%%EOF\n");
+
+    let rep = inspect_file(&pdf).expect("inspect indirect-length PDF");
+    let rev = rep
+        .findings
+        .iter()
+        .find(|f| f.title.contains("Incremental Revision"))
+        .expect("must report exactly 2 revisions");
+    assert!(
+        rev.detail.contains("2 stacked revisions"),
+        "indirect /Length must skip embedded endstream+%%EOF and report exactly 2 revisions, got: {}",
+        rev.detail
+    );
+}
+
+#[test]
+fn pdf_stream_suffix_false_positive_does_not_hang() {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(
+        b"%PDF-1.7\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n\
+4 0 obj\n<< /Length 999999 >>\nstream\nendstream\nendstream\nstream\nendstream\ntrailing data\nendobj\n\
+trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n",
+    );
+    let start = std::time::Instant::now();
+    let r1 = inspect_file(&pdf).expect("inspect suffix stress pdf 1");
+    let r2 = inspect_file(&pdf).expect("inspect suffix stress pdf 2");
+    assert!(start.elapsed().as_millis() < 500);
+    assert_eq!(r1.findings.len(), r2.findings.len());
+}
+
+#[test]
+fn pdf_malformed_nesting_reports_note_and_single_revision_rebuild() {
+    // Stream with declared /Length pointing past EOF and NO endstream -> triggers malformed nesting note
+    let pdf = b"%PDF-1.7\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n\
+4 0 obj\n<< /Length 50000 >>\nstream\nunterminated binary data %%EOF\n";
+
+    let rep = inspect_file(pdf).expect("inspect malformed nesting pdf");
+    assert!(
+        rep.findings.iter().any(|f| f.detail.contains("malformed stream nesting")),
+        "expected malformed nesting note, got {:?}",
+        rep.findings
+    );
+
+    let (sterile, res) = scrub_file(pdf, ScrubOptions::default()).expect("scrub malformed nesting pdf");
+    assert!(res.verified_clean, "scrubbed PDF must still verify clean");
+    let eof_count = sterile.windows(5).filter(|w| *w == b"%%EOF").count();
+    assert_eq!(eof_count, 1, "rebuilt PDF must collapse to exactly 1 %%EOF");
+}
+
+#[test]
+fn jpeg_quality_spread_widened_and_uniform_encoder_override() {
+    let raw = generate_demo_image();
+    let mut qualities = std::collections::BTreeSet::new();
+    for _ in 0..50 {
+        let (_, res) = scrub_file(
+            &raw,
+            ScrubOptions {
+                prefer_jpeg: true,
+                uniform_encoder: false,
+                ..ScrubOptions::default()
+            },
+        )
+        .expect("randomized jpeg scrub");
+        let q_note = res
+            .notes
+            .iter()
+            .find(|n| n.contains("CSPRNG-jittered quality ("))
+            .expect("JPEG quality note required");
+        let q_str = q_note
+            .split("CSPRNG-jittered quality (")
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>();
+        let q: u8 = q_str.parse().expect("parse quality");
+        assert!((85..=97).contains(&q), "quality {q} out of 85..=97 range");
+        qualities.insert(q);
+    }
+    assert!(
+        qualities.len() >= 5,
+        "expected >= 5 distinct JPEG qualities across 50 runs, got {:?}",
+        qualities
+    );
+
+    // Uniform encoder override must always emit Q=92
+    for _ in 0..5 {
+        let (_, res) = scrub_file(
+            &raw,
+            ScrubOptions {
+                prefer_jpeg: true,
+                uniform_encoder: true,
+                ..ScrubOptions::default()
+            },
+        )
+        .expect("uniform jpeg scrub");
+        assert!(
+            res.notes.iter().any(|n| n.contains("deterministic quality (92)")),
+            "expected deterministic quality (92) note, got {:?}",
+            res.notes
+        );
+    }
 }

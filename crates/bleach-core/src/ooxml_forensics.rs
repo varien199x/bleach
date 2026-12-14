@@ -1,17 +1,44 @@
+//! OOXML (`DOCX` / `XLSX` / `PPTX`) forensic X-ray parser and sterile ZIP rebuilder.
+//!
+//! # XML Handling Policy (Task 2)
+//! General entity definitions are never expanded. External entities (DTD fetching) are impossible
+//! by construction — zero network. Parameter-entity tricks therefore cannot cause expansion; worst
+//! case is literal passthrough. All XML sweeps operate structurally over raw bytes in single-pass
+//! linear time, with extracted string values capped at `MAX_XML_STRING_BYTES` (256 KiB).
+//!
+//! # VBA Macro Policy (Task 3)
+//! `vbaProject.bin` (Compound File Binary) is NEVER deep-parsed (zero FAT/mini-FAT/directory
+//! traversal). BLEACH reports presence, byte size, and at most a bounded raw printable-ASCII
+//! heuristic harvest (first 32 runs >= 8 chars, <= 128 chars each, <= 4 KiB total) before
+//! stripping the entry completely on scrub.
+//!
+//! # Inflate Site Inventory (Task 1 — 100% DecompressBudget-accounted)
+//! 1. `inflate_entry()` — method 0 (Stored) -> `budget.consume_stored(..., MAX_OOXML_ENTRY_INFLATED_BYTES, ...)`
+//! 2. `inflate_entry()` — method 8 (Deflate) -> `budget.read_strict(DeflateDecoder::new(...), MAX_OOXML_ENTRY_INFLATED_BYTES, ...)`
+//!
+//! No other `flate2` / `DeflateDecoder` / `ZlibDecoder` inflate call exists in this module.
+
 use crate::{
     BleachError, DecompressBudget, DecodedPayload, FileFormat, FileReport, Finding,
-    MAX_DECOMPRESSED_BYTES, Severity, finalize_report, hex_excerpt, sanitize_display_string,
+    MAX_DECOMPRESSED_BYTES, MAX_OOXML_ENTRY_INFLATED_BYTES, Severity, finalize_report,
+    hex_excerpt, sanitize_display_string,
 };
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use std::io::Write;
 
-const MAX_ZIP_ENTRIES: usize = 2_048;
+pub const MAX_ZIP_ENTRIES: usize = 4_096;
+pub const MAX_XML_STRING_BYTES: usize = 256 * 1024; // 256 KiB defense-in-depth cap per extracted string
+const VBA_HARVEST_MIN_RUN: usize = 8;
+const VBA_HARVEST_MAX_RUNS: usize = 32;
+const VBA_HARVEST_MAX_RUN_LEN: usize = 128;
+const VBA_HARVEST_MAX_TOTAL_BYTES: usize = 4 * 1024; // 4 KiB total harvest cap
 
 struct ZipEntry {
     name: String,
     compression_method: u16,
+    flags: u16,
     crc32: u32,
     mod_time: u16,
     mod_date: u16,
@@ -21,6 +48,13 @@ struct ZipEntry {
     uncompressed_size: u32,
     extra_len: usize,
     comment_len: usize,
+    skipped_reason: Option<String>,
+}
+
+struct ParsedZip {
+    entries: Vec<ZipEntry>,
+    archive_comment_len: usize,
+    archive_end: usize,
 }
 
 fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
@@ -31,6 +65,11 @@ fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
 fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
     let s = data.get(off..off.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn u64_to_usize_checked(v: u64, limit: usize) -> Option<usize> {
+    let u = usize::try_from(v).ok()?;
+    if u <= limit { Some(u) } else { None }
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -48,90 +87,159 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Locate End of Central Directory (EOCD) record and parse ZIP Central Directory entries.
-fn parse_zip_entries(data: &[u8]) -> Result<(Vec<ZipEntry>, usize, usize), BleachError> {
+fn is_primary_ooxml_part(name: &str) -> bool {
+    matches!(
+        name,
+        "[Content_Types].xml" | "word/document.xml" | "xl/workbook.xml" | "ppt/presentation.xml"
+    )
+}
+
+fn is_vba_or_bin_part(name: &str) -> bool {
+    name.ends_with("vbaProject.bin")
+        || ((name.starts_with("word/") || name.starts_with("xl/") || name.starts_with("ppt/"))
+            && name.ends_with(".bin"))
+}
+
+fn locate_eocd(data: &[u8]) -> Option<(usize, usize)> {
     if data.len() < 22 {
-        return Err(BleachError::MalformedContainer("ZIP too short".to_string()));
+        return None;
     }
-    // Search backward up to 65557 bytes for EOCD signature PK\x05\x06
     let search_start = data.len().saturating_sub(65_557);
-    let mut eocd_off = None;
     for pos in (search_start..=data.len() - 22).rev() {
         if &data[pos..pos + 4] == b"PK\x05\x06" {
             let comment_len = read_u16_le(data, pos + 20).unwrap_or(0) as usize;
-            if pos + 22 + comment_len <= data.len() {
-                eocd_off = Some((pos, comment_len));
-                break;
+            if pos.saturating_add(22).saturating_add(comment_len) <= data.len() {
+                return Some((pos, comment_len));
             }
         }
     }
-    let (eocd_pos, archive_comment_len) = eocd_off.ok_or_else(|| {
+    None
+}
+
+/// Parse ZIP Central Directory with strict `u64 -> usize` saturating/checked bounds,
+/// `MAX_ZIP_ENTRIES` enforcement, pre-allocation uncompressed-size budget check, and
+/// soft per-entry handling for overlapping / data-descriptor edge cases.
+fn parse_zip_entries(data: &[u8]) -> Result<ParsedZip, BleachError> {
+    let (eocd_pos, archive_comment_len) = locate_eocd(data).ok_or_else(|| {
         BleachError::MalformedContainer("missing ZIP End of Central Directory".to_string())
     })?;
 
     let entry_count = read_u16_le(data, eocd_pos + 10).unwrap_or(0) as usize;
-    let cd_size = read_u32_le(data, eocd_pos + 12).unwrap_or(0) as usize;
-    let cd_offset = read_u32_le(data, eocd_pos + 16).unwrap_or(0) as usize;
-
     if entry_count > MAX_ZIP_ENTRIES {
-        return Err(BleachError::MalformedContainer(format!(
-            "ZIP entry count {entry_count} exceeds safety cap ({MAX_ZIP_ENTRIES})"
-        )));
+        return Err(BleachError::ZipEntryLimit {
+            actual: entry_count,
+            limit: MAX_ZIP_ENTRIES,
+        });
     }
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .filter(|&e| e <= data.len())
-        .ok_or_else(|| {
-            BleachError::MalformedContainer("ZIP Central Directory out of bounds".to_string())
-        })?;
+
+    let cd_size_u64 = read_u32_le(data, eocd_pos + 12).unwrap_or(0) as u64;
+    let cd_offset_u64 = read_u32_le(data, eocd_pos + 16).unwrap_or(0) as u64;
+    let cd_end_u64 = cd_offset_u64.saturating_add(cd_size_u64);
+    let cd_offset = u64_to_usize_checked(cd_offset_u64, data.len()).ok_or_else(|| {
+        BleachError::MalformedContainer("ZIP Central Directory offset out of bounds".to_string())
+    })?;
+    let cd_end = u64_to_usize_checked(cd_end_u64, data.len()).ok_or_else(|| {
+        BleachError::MalformedContainer("ZIP Central Directory out of bounds".to_string())
+    })?;
 
     let mut entries = Vec::with_capacity(entry_count.min(256));
+    let mut declared_uncompressed_total: u64 = 0;
+    let mut occupied_ranges: Vec<(usize, usize)> = Vec::with_capacity(entry_count.min(256));
     let mut pos = cd_offset;
+
     for _ in 0..entry_count {
-        if pos + 46 > cd_end || &data[pos..pos + 4] != b"PK\x01\x02" {
+        if pos.saturating_add(46) > cd_end || &data[pos..pos + 4] != b"PK\x01\x02" {
             break;
         }
         let version_made_by = read_u16_le(data, pos + 4).unwrap_or(0);
+        let flags = read_u16_le(data, pos + 8).unwrap_or(0);
         let compression_method = read_u16_le(data, pos + 10).unwrap_or(0);
         let mod_time = read_u16_le(data, pos + 12).unwrap_or(0);
         let mod_date = read_u16_le(data, pos + 14).unwrap_or(0);
         let crc32 = read_u32_le(data, pos + 16).unwrap_or(0);
-        let comp_size = read_u32_le(data, pos + 20).unwrap_or(0) as usize;
+        let comp_size_u64 = read_u32_le(data, pos + 20).unwrap_or(0) as u64;
         let uncomp_size = read_u32_le(data, pos + 24).unwrap_or(0);
         let name_len = read_u16_le(data, pos + 28).unwrap_or(0) as usize;
         let extra_len = read_u16_le(data, pos + 30).unwrap_or(0) as usize;
         let comment_len = read_u16_le(data, pos + 32).unwrap_or(0) as usize;
-        let local_off = read_u32_le(data, pos + 42).unwrap_or(0) as usize;
+        let local_off_u64 = read_u32_le(data, pos + 42).unwrap_or(0) as u64;
 
-        let name_end = pos + 46 + name_len;
-        if name_end + extra_len + comment_len > cd_end {
+        let name_end = pos.saturating_add(46).saturating_add(name_len);
+        let next_pos = name_end.saturating_add(extra_len).saturating_add(comment_len);
+        if next_pos > cd_end {
             break;
         }
         let name = String::from_utf8_lossy(&data[pos + 46..name_end]).to_string();
 
-        // Read local file header to find actual compressed data slice
-        let compressed_data = if local_off + 30 <= data.len()
-            && &data[local_off..local_off + 4] == b"PK\x03\x04"
+        // Pre-allocation uncompressed-size budget guard (catches honest zip bombs before inflating!)
+        if (uncomp_size as usize) > MAX_OOXML_ENTRY_INFLATED_BYTES {
+            return Err(BleachError::DecompressionLimit {
+                limit: MAX_OOXML_ENTRY_INFLATED_BYTES,
+                context: format!("declared entry size on {name}"),
+            });
+        }
+        declared_uncompressed_total = declared_uncompressed_total.saturating_add(uncomp_size as u64);
+        if declared_uncompressed_total > MAX_DECOMPRESSED_BYTES as u64 {
+            return Err(BleachError::DecompressionLimit {
+                limit: MAX_DECOMPRESSED_BYTES,
+                context: format!("declared cumulative uncompressed size at {name}"),
+            });
+        }
+
+        let mut skipped_reason: Option<String> = None;
+        let mut compressed_data = Vec::new();
+        let local_off = u64_to_usize_checked(local_off_u64, data.len()).unwrap_or(data.len());
+
+        if local_off.saturating_add(30) > data.len()
+            || &data[local_off..local_off + 4] != b"PK\x03\x04"
         {
-            let l_name_len = read_u16_le(data, local_off + 26).unwrap_or(0) as usize;
-            let l_extra_len = read_u16_le(data, local_off + 28).unwrap_or(0) as usize;
-            let data_start = local_off
+            skipped_reason = Some("invalid local file header offset/signature".to_string());
+        } else {
+            let l_flags = read_u16_le(data, local_off + 6).unwrap_or(0);
+            let l_name_len = read_u16_le(data, local_off + 26).unwrap_or(0) as u64;
+            let l_extra_len = read_u16_le(data, local_off + 28).unwrap_or(0) as u64;
+            let data_start_u64 = local_off_u64
                 .saturating_add(30)
                 .saturating_add(l_name_len)
                 .saturating_add(l_extra_len);
-            let data_end = data_start.saturating_add(comp_size);
-            if data_end <= data.len() {
-                data[data_start..data_end].to_vec()
+            let data_end_u64 = data_start_u64.saturating_add(comp_size_u64);
+
+            let has_zero_dd = ((flags | l_flags) & 0x0008) != 0 && comp_size_u64 == 0 && uncomp_size > 0;
+            if has_zero_dd {
+                skipped_reason = Some("data-descriptor entry with zero Central Directory compressed size".to_string());
+            } else if let (Some(ds), Some(de)) = (
+                u64_to_usize_checked(data_start_u64, data.len()),
+                u64_to_usize_checked(data_end_u64, data.len()),
+            ) {
+                let overlaps = de > ds
+                    && occupied_ranges
+                        .iter()
+                        .any(|&(os, oe)| ds < oe && os < de);
+                if overlaps {
+                    skipped_reason = Some("overlapping ZIP local data range (polyglot/zip-bomb structure)".to_string());
+                } else {
+                    if de > ds {
+                        occupied_ranges.push((ds, de));
+                    }
+                    compressed_data = data[ds..de].to_vec();
+                }
             } else {
-                Vec::new()
+                skipped_reason = Some("compressed entry payload extends beyond archive bounds".to_string());
             }
-        } else {
-            Vec::new()
-        };
+        }
+
+        if let Some(ref reason) = skipped_reason
+            && is_primary_ooxml_part(&name)
+        {
+            return Err(BleachError::MalformedContainer(format!(
+                "primary OOXML part '{name}' unreadable: {reason}"
+            )));
+        }
 
         entries.push(ZipEntry {
             name,
             compression_method,
+            flags,
             crc32,
             mod_time,
             mod_date,
@@ -141,95 +249,235 @@ fn parse_zip_entries(data: &[u8]) -> Result<(Vec<ZipEntry>, usize, usize), Bleac
             uncompressed_size: uncomp_size,
             extra_len,
             comment_len,
+            skipped_reason,
         });
 
-        pos = name_end + extra_len + comment_len;
+        pos = next_pos;
     }
 
-    let archive_end = eocd_pos + 22 + archive_comment_len;
-    Ok((entries, archive_comment_len, archive_end))
+    let archive_end = eocd_pos.saturating_add(22).saturating_add(archive_comment_len);
+    Ok(ParsedZip {
+        entries,
+        archive_comment_len,
+        archive_end,
+    })
 }
 
-fn inflate_entry(entry: &ZipEntry, budget: &mut DecompressBudget) -> Option<Vec<u8>> {
+/// Strictly inflate a ZIP entry through the shared `DecompressBudget`.
+/// Both Stored (method 0) and Deflate (method 8) charge against per-entry and cumulative caps.
+fn inflate_entry(entry: &ZipEntry, budget: &mut DecompressBudget) -> Result<Vec<u8>, BleachError> {
+    if let Some(ref reason) = entry.skipped_reason {
+        return Err(BleachError::MalformedContainer(format!(
+            "entry '{}' skipped: {reason}",
+            entry.name
+        )));
+    }
     match entry.compression_method {
-        0 => {
-            // Stored
-            let take = entry.compressed_data.len().min(budget.remaining());
-            let mut slice_budget = DecompressBudget::new(take);
-            let out = slice_budget.read_bounded(entry.compressed_data.as_slice(), take);
-            // Deduct from global budget
-            let _ = budget.read_bounded(std::io::empty(), 0);
-            Some(out)
-        }
-        8 => {
-            // Raw deflate with global cumulative decompression budget
-            let out = budget.read_bounded(
-                DeflateDecoder::new(entry.compressed_data.as_slice()),
-                MAX_DECOMPRESSED_BYTES.min(entry.uncompressed_size.max(65_536) as usize),
-            );
-            Some(out)
-        }
-        _ => None,
+        0 => budget.consume_stored(
+            &entry.compressed_data,
+            MAX_OOXML_ENTRY_INFLATED_BYTES,
+            &entry.name,
+        ),
+        8 => budget.read_strict(
+            DeflateDecoder::new(entry.compressed_data.as_slice()),
+            MAX_OOXML_ENTRY_INFLATED_BYTES,
+            &entry.name,
+        ),
+        other => Err(BleachError::MalformedContainer(format!(
+            "unsupported ZIP compression method {other} on {}",
+            entry.name
+        ))),
     }
 }
 
-/// Detect OOXML format strictly from ZIP Central Directory entries.
+/// Detect OOXML format strictly from ZIP Central Directory entry names (zero inflation).
+/// Scans up to the first 64 entries even if `entry_count > MAX_ZIP_ENTRIES` so oversized
+/// OOXML bombs route into `inspect_ooxml` and return the typed `ZipEntryLimit` error.
 pub fn detect_ooxml_format(data: &[u8]) -> Option<FileFormat> {
-    let (entries, _, _) = parse_zip_entries(data).ok()?;
+    let (eocd_pos, _) = locate_eocd(data)?;
+    let entry_count = read_u16_le(data, eocd_pos + 10).unwrap_or(0) as usize;
+    let cd_size = read_u32_le(data, eocd_pos + 12).unwrap_or(0) as u64;
+    let cd_offset = read_u32_le(data, eocd_pos + 16).unwrap_or(0) as u64;
+    let mut pos = u64_to_usize_checked(cd_offset, data.len())?;
+    let cd_end = u64_to_usize_checked(cd_offset.saturating_add(cd_size), data.len())?;
+
     let mut has_content_types = false;
     let mut fmt = None;
-    for e in &entries {
-        if e.name == "[Content_Types].xml" {
-            has_content_types = true;
-        } else if e.name == "word/document.xml" {
-            fmt = Some(FileFormat::Docx);
-        } else if e.name == "xl/workbook.xml" {
-            fmt = Some(FileFormat::Xlsx);
-        } else if e.name == "ppt/presentation.xml" {
-            fmt = Some(FileFormat::Pptx);
+    let scan_limit = entry_count.min(MAX_ZIP_ENTRIES);
+    for _ in 0..scan_limit {
+        if pos.saturating_add(46) > cd_end || &data[pos..pos + 4] != b"PK\x01\x02" {
+            break;
         }
+        let name_len = read_u16_le(data, pos + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(data, pos + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(data, pos + 32).unwrap_or(0) as usize;
+        let name_end = pos.saturating_add(46).saturating_add(name_len);
+        let next_pos = name_end.saturating_add(extra_len).saturating_add(comment_len);
+        if next_pos > cd_end {
+            break;
+        }
+        match &data[pos + 46..name_end] {
+            b"[Content_Types].xml" => has_content_types = true,
+            b"word/document.xml" => fmt = Some(FileFormat::Docx),
+            b"xl/workbook.xml" => fmt = Some(FileFormat::Xlsx),
+            b"ppt/presentation.xml" => fmt = Some(FileFormat::Pptx),
+            _ => {}
+        }
+        if has_content_types && fmt.is_some() {
+            return fmt;
+        }
+        pos = next_pos;
     }
     if has_content_types { fmt } else { None }
 }
 
-fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+/// Cap any extracted XML text value to `MAX_XML_STRING_BYTES` (defense-in-depth, zero entity expansion).
+fn cap_xml_slice(raw: &str) -> (&str, bool) {
+    if raw.len() <= MAX_XML_STRING_BYTES {
+        (raw, false)
+    } else {
+        let mut end = MAX_XML_STRING_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&raw[..end], true)
+    }
+}
+
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<(String, bool)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let start = xml.find(&open)?;
     let after_open = xml[start..].find('>')? + start + 1;
     let end = xml[after_open..].find(&close)? + after_open;
-    let val = sanitize_display_string(&xml[after_open..end], 180);
-    if val.is_empty() { None } else { Some(val) }
+    let (capped, truncated) = cap_xml_slice(&xml[after_open..end]);
+    let val = sanitize_display_string(capped, 180);
+    if val.is_empty() {
+        None
+    } else {
+        Some((val, truncated))
+    }
 }
 
-/// Extract all deleted text snippets inside `<w:del ...>...</w:del>` tracked changes!
-fn extract_word_deletions(xml: &str) -> Vec<String> {
-    let mut deleted = Vec::new();
-    let mut pos = 0usize;
-    while let Some(rel) = xml[pos..].find("<w:del") {
-        let start = pos + rel;
-        let next_ch = xml.as_bytes().get(start + 6).copied().unwrap_or(0);
-        if next_ch != b' ' && next_ch != b'>' {
-            pos = start + 6;
-            continue;
-        }
-        let Some(end_rel) = xml[start..].find("</w:del>") else {
-            break;
-        };
-        let block = &xml[start..start + end_rel + 8];
-        if let Some(txt) = extract_xml_tag_value(block, "w:delText") {
-            deleted.push(txt);
-        }
-        pos = start + end_rel + 8;
-        if deleted.len() >= 20 {
-            break;
+/// Single-pass linear scan over `word/document.xml` bytes extracting:
+/// - `<w:del ...>...</w:del>` deleted draft text snippets (capped at `MAX_XML_STRING_BYTES`, zero entity expansion)
+/// - presence of `<w:ins` tracked insertions
+/// - presence of `w:rsid` session fingerprints
+/// - presence of `<!ENTITY` / `<!DOCTYPE` XML entity declarations
+struct WordDocScan {
+    deletions: Vec<String>,
+    any_truncated: bool,
+    has_insertions: bool,
+    has_rsid: bool,
+    has_dtd_entity: bool,
+}
+
+fn scan_word_document_linear(xml: &str) -> WordDocScan {
+    let bytes = xml.as_bytes();
+    let n = bytes.len();
+    let mut scan = WordDocScan {
+        deletions: Vec::new(),
+        any_truncated: false,
+        has_insertions: false,
+        has_rsid: false,
+        has_dtd_entity: false,
+    };
+
+    let mut i = 0usize;
+    let mut del_bytes_total = 0usize;
+    while i < n {
+        match bytes[i] {
+            b'<' => {
+                if bytes[i..].starts_with(b"<!ENTITY") || bytes[i..].starts_with(b"<!DOCTYPE") {
+                    scan.has_dtd_entity = true;
+                    i += 8;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"<w:ins")
+                    && matches!(bytes.get(i + 6), Some(b' ' | b'>'))
+                {
+                    scan.has_insertions = true;
+                    i += 6;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"<w:del")
+                    && matches!(bytes.get(i + 6), Some(b' ' | b'>'))
+                    && let Some(end_rel) = xml[i..].find("</w:del>")
+                {
+                    let block = &xml[i..i + end_rel + 8];
+                    if scan.deletions.len() < 20
+                        && del_bytes_total < MAX_XML_STRING_BYTES
+                        && let Some((txt, trunc)) = extract_xml_tag_value(block, "w:delText")
+                    {
+                        if trunc {
+                            scan.any_truncated = true;
+                        }
+                        del_bytes_total = del_bytes_total.saturating_add(txt.len());
+                        scan.deletions.push(txt);
+                    }
+                    i += end_rel + 8;
+                    continue;
+                }
+                i += 1;
+            }
+            b'w' => {
+                if !scan.has_rsid && bytes[i..].starts_with(b"w:rsid") {
+                    scan.has_rsid = true;
+                    i += 6;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
-    deleted
+    scan
 }
 
-/// Strip `<w:del ...>...</w:del>` blocks, unwrap `<w:ins ...>` / `</w:ins>` tracked insertions,
-/// and remove `w:rsid*` session fingerprint attributes from Word XML.
+/// Bounded raw printable-ASCII heuristic harvest for `vbaProject.bin` (Task 3).
+/// NEVER parses CFB sectors, FAT chains, or directory rings.
+/// Limits: runs >= 8 printable ASCII bytes, max 32 runs, max 128 chars/run, <= 4 KiB total.
+fn harvest_vba_ascii_runs(raw: &[u8]) -> Vec<String> {
+    let mut runs = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut current = Vec::with_capacity(VBA_HARVEST_MAX_RUN_LEN);
+
+    let flush = |cur: &mut Vec<u8>, runs: &mut Vec<String>, total: &mut usize| {
+        if cur.len() >= VBA_HARVEST_MIN_RUN
+            && runs.len() < VBA_HARVEST_MAX_RUNS
+            && *total < VBA_HARVEST_MAX_TOTAL_BYTES
+        {
+            let allowed = (VBA_HARVEST_MAX_TOTAL_BYTES - *total).min(cur.len());
+            let s = sanitize_display_string(&String::from_utf8_lossy(&cur[..allowed]), VBA_HARVEST_MAX_RUN_LEN);
+            if s.len() >= VBA_HARVEST_MIN_RUN {
+                *total = total.saturating_add(s.len());
+                runs.push(s);
+            }
+        }
+        cur.clear();
+    };
+
+    for &b in raw {
+        if runs.len() >= VBA_HARVEST_MAX_RUNS || total_bytes >= VBA_HARVEST_MAX_TOTAL_BYTES {
+            break;
+        }
+        if (0x20..=0x7E).contains(&b) {
+            if current.len() < VBA_HARVEST_MAX_RUN_LEN {
+                current.push(b);
+            }
+        } else if !current.is_empty() {
+            flush(&mut current, &mut runs, &mut total_bytes);
+        }
+    }
+    if !current.is_empty() {
+        flush(&mut current, &mut runs, &mut total_bytes);
+    }
+    runs
+}
+
+/// Single-pass-per-stage linear scrub of `word/document.xml`:
+/// strips `<w:del ...>...</w:del>`, unwraps `<w:ins ...>`, removes `w:rsid*` attributes,
+/// and strips `<!DOCTYPE ...>` / `<!ENTITY ...>` declarations.
 fn scrub_word_xml(xml: &str) -> String {
     // 1. Remove all <w:del ...>...</w:del> tracked deletions
     let mut out = String::with_capacity(xml.len());
@@ -252,7 +500,7 @@ fn scrub_word_xml(xml: &str) -> String {
     }
     out.push_str(&xml[pos..]);
 
-    // 2. Unwrap <w:ins ...> and </w:ins> tags (accepting visible text while purging author/date metadata)
+    // 2. Unwrap <w:ins ...> and </w:ins> tags
     let mut no_ins = String::with_capacity(out.len());
     let mut p = 0usize;
     while let Some(rel) = out[p..].find("<w:ins") {
@@ -274,32 +522,49 @@ fn scrub_word_xml(xml: &str) -> String {
     no_ins.push_str(&out[p..]);
     let no_ins = no_ins.replace("</w:ins>", "");
 
-    // 3. Strip all w:rsid* attributes regardless of leading whitespace or malformed quotes
-    let mut clean = String::with_capacity(no_ins.len());
+    // 3. Strip <!DOCTYPE ...> declarations (including internal entity subsets `[...]`)
+    let mut no_dtd = String::with_capacity(no_ins.len());
+    let mut d = 0usize;
+    while let Some(rel) = no_ins[d..].find("<!DOCTYPE") {
+        let start = d + rel;
+        no_dtd.push_str(&no_ins[d..start]);
+        if let Some(bracket_end) = no_ins[start..].find("]>") {
+            d = start + bracket_end + 2;
+        } else if let Some(gt) = no_ins[start..].find('>') {
+            d = start + gt + 1;
+        } else {
+            d = no_ins.len();
+            break;
+        }
+    }
+    no_dtd.push_str(&no_ins[d..]);
+
+    // 4. Strip all w:rsid* attributes regardless of leading whitespace or malformed quotes
+    let mut clean = String::with_capacity(no_dtd.len());
     let mut q = 0usize;
-    while let Some(rel) = no_ins[q..].find("w:rsid") {
+    while let Some(rel) = no_dtd[q..].find("w:rsid") {
         let start = q + rel;
-        let trim_start = if start > q && no_ins.as_bytes()[start - 1] == b' ' {
+        let trim_start = if start > q && no_dtd.as_bytes()[start - 1] == b' ' {
             start - 1
         } else {
             start
         };
-        clean.push_str(&no_ins[q..trim_start]);
-        let after_eq = no_ins[start..].find('"').map(|i| start + i + 1);
+        clean.push_str(&no_dtd[q..trim_start]);
+        let after_eq = no_dtd[start..].find('"').map(|i| start + i + 1);
         if let Some(val_start) = after_eq
-            && let Some(val_end_rel) = no_ins[val_start..].find('"')
+            && let Some(val_end_rel) = no_dtd[val_start..].find('"')
         {
             q = val_start + val_end_rel + 1;
             continue;
         }
         q = start + 6;
     }
-    clean.push_str(&no_ins[q..]);
+    clean.push_str(&no_dtd[q..]);
     clean
 }
 
 pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, BleachError> {
-    let (entries, archive_comment_len, archive_end) = parse_zip_entries(data)?;
+    let parsed = parse_zip_entries(data)?;
     let mut findings = Vec::new();
     let mut decoded_payloads = Vec::new();
     let mut summary_tags = Vec::new();
@@ -309,18 +574,37 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
     let mut non_zero_zip_timestamps = 0usize;
     let mut zip_extra_or_comment_entries = 0usize;
 
-    for e in &entries {
-        if e.mod_time != 0 || e.mod_date != 0x0021 && e.mod_date != 0 || e.version_made_by > 20 {
+    for e in &parsed.entries {
+        if let Some(ref reason) = e.skipped_reason {
+            seq += 1;
+            findings.push(Finding {
+                id: format!("xml-{seq:04}"),
+                category: "ZIP ANOMALY".to_string(),
+                title: format!("Skipped Malformed ZIP Entry ({})", sanitize_display_string(&e.name, 80)),
+                detail: reason.clone(),
+                severity: Severity::Warning,
+                offset: e.local_header_offset,
+                length: e.compressed_data.len(),
+                hex_excerpt: hex_excerpt(data, e.local_header_offset, 24),
+                removable: true,
+            });
+            continue;
+        }
+
+        if e.mod_time != 0
+            || (e.mod_date != 0x0021 && e.mod_date != 0)
+            || e.version_made_by > 20
+            || (e.flags & 0x0008) != 0
+        {
             non_zero_zip_timestamps += 1;
         }
         if e.extra_len > 0 || e.comment_len > 0 {
             zip_extra_or_comment_entries += 1;
         }
 
-        // 1. docProps/core.xml (Author, LastModifiedBy, Created, Modified, Revision)
-        if e.name == "docProps/core.xml"
-            && let Some(bytes) = inflate_entry(e, &mut budget)
-        {
+        // 1. docProps/core.xml
+        if e.name == "docProps/core.xml" {
+            let bytes = inflate_entry(e, &mut budget)?;
             let xml = String::from_utf8_lossy(&bytes);
             for (tag, title, sev) in [
                 ("dc:creator", "Office Author (dc:creator)", Severity::Critical),
@@ -331,7 +615,7 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                 ("dc:title", "Office Document Title", Severity::Info),
                 ("dc:subject", "Office Document Subject", Severity::Info),
             ] {
-                if let Some(val) = extract_xml_tag_value(&xml, tag) {
+                if let Some((val, _)) = extract_xml_tag_value(&xml, tag) {
                     seq += 1;
                     if !summary_tags.iter().any(|t| t == "OFFICE PROPS") {
                         summary_tags.push("OFFICE PROPS".to_string());
@@ -349,12 +633,12 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                     });
                 }
             }
+            continue;
         }
 
-        // 2. docProps/app.xml (Application, Company, Manager, TotalTime)
-        if e.name == "docProps/app.xml"
-            && let Some(bytes) = inflate_entry(e, &mut budget)
-        {
+        // 2. docProps/app.xml
+        if e.name == "docProps/app.xml" {
+            let bytes = inflate_entry(e, &mut budget)?;
             let xml = String::from_utf8_lossy(&bytes);
             for (tag, title, sev) in [
                 ("Company", "Office Organization / Company", Severity::Critical),
@@ -363,7 +647,7 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                 ("TotalTime", "Office Total Editing Time (minutes)", Severity::Warning),
                 ("Template", "Office Document Template", Severity::Info),
             ] {
-                if let Some(val) = extract_xml_tag_value(&xml, tag) {
+                if let Some((val, _)) = extract_xml_tag_value(&xml, tag) {
                     seq += 1;
                     findings.push(Finding {
                         id: format!("xml-{seq:04}"),
@@ -378,10 +662,12 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                     });
                 }
             }
+            continue;
         }
 
         // 3. Custom properties & thumbnails
         if e.name == "docProps/custom.xml" {
+            let _ = inflate_entry(e, &mut budget)?;
             seq += 1;
             findings.push(Finding {
                 id: format!("xml-{seq:04}"),
@@ -394,6 +680,7 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                 hex_excerpt: hex_excerpt(data, e.local_header_offset, 24),
                 removable: true,
             });
+            continue;
         }
 
         if e.name.starts_with("docProps/thumbnail.") {
@@ -402,17 +689,22 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                 id: format!("xml-{seq:04}"),
                 category: "THUMBNAIL".to_string(),
                 title: format!("Embedded Document Preview Thumbnail ({})", e.name),
-                detail: format!("{} bytes (may show earlier unredacted page preview)", e.uncompressed_size),
+                detail: format!(
+                    "{} bytes (may show earlier unredacted page preview)",
+                    e.uncompressed_size
+                ),
                 severity: Severity::Critical,
                 offset: e.local_header_offset,
                 length: e.compressed_data.len(),
                 hex_excerpt: hex_excerpt(data, e.local_header_offset, 24),
                 removable: true,
             });
+            continue;
         }
 
         // 4. Reviewer Comments
         if e.name.contains("comments") && e.name.ends_with(".xml") {
+            let _ = inflate_entry(e, &mut budget)?;
             seq += 1;
             if !summary_tags.iter().any(|t| t == "COMMENTS") {
                 summary_tags.push("COMMENTS".to_string());
@@ -421,17 +713,35 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                 id: format!("xml-{seq:04}"),
                 category: "COMMENTS".to_string(),
                 title: format!("Embedded Reviewer Comments ({})", e.name),
-                detail: format!("{} bytes of reviewer comments & author attributions", e.uncompressed_size),
+                detail: format!(
+                    "{} bytes of reviewer comments & author attributions",
+                    e.uncompressed_size
+                ),
                 severity: Severity::Critical,
                 offset: e.local_header_offset,
                 length: e.compressed_data.len(),
                 hex_excerpt: hex_excerpt(data, e.local_header_offset, 24),
                 removable: true,
             });
+            continue;
         }
 
-        // 5. VBA Macros
-        if e.name.ends_with("vbaProject.bin") {
+        // 5. VBA Macros — detect & bounded 4 KiB ASCII heuristic ONLY (NEVER parse CFB!)
+        if is_vba_or_bin_part(&e.name) {
+            let raw_vba = inflate_entry(e, &mut budget)?;
+            let runs = harvest_vba_ascii_runs(&raw_vba);
+            let detail = if runs.is_empty() {
+                format!(
+                    "{} bytes of VBA/binary macro payload (detected & stripped; not CFB-parsed)",
+                    raw_vba.len()
+                )
+            } else {
+                format!(
+                    "{} bytes — heuristic raw ASCII runs (not CFB-parsed): {}",
+                    raw_vba.len(),
+                    sanitize_display_string(&runs.join(" | "), 220)
+                )
+            };
             seq += 1;
             if !summary_tags.iter().any(|t| t == "VBA MACROS") {
                 summary_tags.push("VBA MACROS".to_string());
@@ -440,32 +750,54 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                 id: format!("xml-{seq:04}"),
                 category: "ACTIVE SCRIPT".to_string(),
                 title: format!("Embedded VBA Macro Binary ({})", e.name),
-                detail: format!("{} bytes of executable Office VBA macro code", e.uncompressed_size),
+                detail,
                 severity: Severity::Critical,
                 offset: e.local_header_offset,
                 length: e.compressed_data.len(),
                 hex_excerpt: hex_excerpt(data, e.local_header_offset, 24),
                 removable: true,
             });
+            continue;
         }
 
-        // 6. Word tracked changes (<w:del>, <w:ins>) & RSID revision session fingerprints
-        if e.name == "word/document.xml"
-            && let Some(bytes) = inflate_entry(e, &mut budget)
-        {
+        // 6. Word document.xml — single-pass linear scan, zero entity expansion
+        if e.name == "word/document.xml" {
+            let bytes = inflate_entry(e, &mut budget)?;
             let xml = String::from_utf8_lossy(&bytes);
-            let deletions = extract_word_deletions(&xml);
-            if !deletions.is_empty() {
+            let scan = scan_word_document_linear(&xml);
+            if scan.has_dtd_entity {
+                seq += 1;
+                findings.push(Finding {
+                    id: format!("xml-{seq:04}"),
+                    category: "XML DTD/ENTITY".to_string(),
+                    title: "XML DOCTYPE / Entity Declaration (Not Expanded)".to_string(),
+                    detail: "Entity definitions are never expanded and external DTDs are never fetched; stripped on scrub.".to_string(),
+                    severity: Severity::Critical,
+                    offset: e.local_header_offset,
+                    length: e.compressed_data.len(),
+                    hex_excerpt: hex_excerpt(data, e.local_header_offset, 24),
+                    removable: true,
+                });
+            }
+            if !scan.deletions.is_empty() {
                 seq += 1;
                 if !summary_tags.iter().any(|t| t == "TRACKED DELETIONS") {
                     summary_tags.push("TRACKED DELETIONS".to_string());
                 }
-                let joined = deletions.join(" | ");
+                let joined = scan.deletions.join(" | ");
+                let suffix = if scan.any_truncated {
+                    " [truncated at 256 KiB cap]"
+                } else {
+                    ""
+                };
                 findings.push(Finding {
                     id: format!("xml-{seq:04}"),
                     category: "TRACKED CHANGES".to_string(),
-                    title: format!("Deleted Draft Text Still Embedded ({} <w:del> spans)", deletions.len()),
-                    detail: sanitize_display_string(&joined, 220),
+                    title: format!(
+                        "Deleted Draft Text Still Embedded ({} <w:del> spans)",
+                        scan.deletions.len()
+                    ),
+                    detail: format!("{}{suffix}", sanitize_display_string(&joined, 220)),
                     severity: Severity::Critical,
                     offset: e.local_header_offset,
                     length: e.compressed_data.len(),
@@ -481,7 +813,7 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                     confidence: "EXACT".to_string(),
                 });
             }
-            if xml.contains("<w:ins ") || xml.contains("<w:ins>") {
+            if scan.has_insertions {
                 seq += 1;
                 findings.push(Finding {
                     id: format!("xml-{seq:04}"),
@@ -495,7 +827,7 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                     removable: true,
                 });
             }
-            if xml.contains("w:rsid") {
+            if scan.has_rsid {
                 seq += 1;
                 findings.push(Finding {
                     id: format!("xml-{seq:04}"),
@@ -509,10 +841,15 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
                     removable: true,
                 });
             }
+            continue;
         }
+
+        // Charge all remaining archive entries through the cumulative DecompressBudget
+        // so zip bombs hiding inside arbitrary entries (e.g., word/media/bomb.bin) are caught!
+        let _ = inflate_entry(e, &mut budget)?;
     }
 
-    if non_zero_zip_timestamps > 0 || zip_extra_or_comment_entries > 0 || archive_comment_len > 0 {
+    if non_zero_zip_timestamps > 0 || zip_extra_or_comment_entries > 0 || parsed.archive_comment_len > 0 {
         seq += 1;
         findings.push(Finding {
             id: format!("xml-{seq:04}"),
@@ -529,8 +866,8 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
         });
     }
 
-    if archive_end < data.len() {
-        let trail = &data[archive_end..];
+    if parsed.archive_end < data.len() {
+        let trail = &data[parsed.archive_end..];
         seq += 1;
         summary_tags.push("TRAILING PAYLOAD".to_string());
         findings.push(Finding {
@@ -539,9 +876,9 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
             title: "Trailing Bytes Appended After OOXML ZIP End".to_string(),
             detail: format!("{} unexpected trailing bytes after EOCD", trail.len()),
             severity: Severity::Critical,
-            offset: archive_end,
+            offset: parsed.archive_end,
             length: trail.len(),
-            hex_excerpt: hex_excerpt(data, archive_end, 28),
+            hex_excerpt: hex_excerpt(data, parsed.archive_end, 28),
             removable: true,
         });
     }
@@ -556,7 +893,7 @@ pub fn inspect_ooxml(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
     ))
 }
 
-fn write_sterile_zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn write_sterile_zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut cd = Vec::new();
 
@@ -574,38 +911,36 @@ fn write_sterile_zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
         let local_offset = out.len() as u32;
         let name_bytes = name.as_bytes();
 
-        // Local File Header (zeroed DOS mod_time=0, mod_date=0x0021 [1980-01-01], zero extra)
         out.extend_from_slice(b"PK\x03\x04");
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&method.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod_time = 00:00:00
-        out.extend_from_slice(&0x0021u16.to_le_bytes()); // mod_date = 1980-01-01
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x0021u16.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&(raw_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len = 0
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name_bytes);
         out.extend_from_slice(&payload);
 
-        // Central Directory Header
         cd.extend_from_slice(b"PK\x01\x02");
-        cd.extend_from_slice(&20u16.to_le_bytes()); // version made by (normalized DOS 2.0)
-        cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&method.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes()); // mod_time = 0
-        cd.extend_from_slice(&0x0021u16.to_le_bytes()); // mod_date = 1980-01-01
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0x0021u16.to_le_bytes());
         cd.extend_from_slice(&crc.to_le_bytes());
         cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(raw_bytes.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes()); // extra len = 0
-        cd.extend_from_slice(&0u16.to_le_bytes()); // comment len = 0
-        cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
         cd.extend_from_slice(&local_offset.to_le_bytes());
         cd.extend_from_slice(name_bytes);
     }
@@ -615,7 +950,6 @@ fn write_sterile_zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let count = files.len() as u16;
     out.extend_from_slice(&cd);
 
-    // End of Central Directory (zero archive comment)
     out.extend_from_slice(b"PK\x05\x06");
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -631,19 +965,21 @@ pub fn scrub_ooxml(
     data: &[u8],
     format: FileFormat,
 ) -> Result<(Vec<u8>, FileFormat, Vec<String>), BleachError> {
-    let (entries, _, _) = parse_zip_entries(data)?;
+    let parsed = parse_zip_entries(data)?;
     let mut budget = DecompressBudget::default();
-    let mut clean_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(entries.len());
+    let mut clean_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(parsed.entries.len());
 
     let empty_core = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\"/>";
     let empty_app = b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"/>";
 
-    for e in &entries {
-        // Drop custom props, thumbnails, reviewer comments, and VBA macros completely
+    for e in &parsed.entries {
+        if e.skipped_reason.is_some() {
+            continue;
+        }
         if e.name == "docProps/custom.xml"
             || e.name.starts_with("docProps/thumbnail.")
             || (e.name.contains("comments") && e.name.ends_with(".xml"))
-            || e.name.ends_with("vbaProject.bin")
+            || is_vba_or_bin_part(&e.name)
         {
             continue;
         }
@@ -656,12 +992,7 @@ pub fn scrub_ooxml(
             continue;
         }
 
-        let Some(raw) = inflate_entry(e, &mut budget) else {
-            return Err(BleachError::MalformedContainer(format!(
-                "unsupported ZIP compression method {} on {}",
-                e.compression_method, e.name
-            )));
-        };
+        let raw = inflate_entry(e, &mut budget)?;
         if crc32_ieee(&raw) != e.crc32 {
             return Err(BleachError::MalformedContainer(format!(
                 "corrupt ZIP entry CRC32 on {}",
@@ -683,7 +1014,7 @@ pub fn scrub_ooxml(
         rebuilt,
         format,
         vec![
-            "Rebuilt sterile OOXML ZIP with normalized timestamps (1980-01-01), stripped docProps (core/app/custom/thumbnail), reviewer comments, VBA macros, tracked deletions (<w:del>), tracked insertion authors (<w:ins>), and w:rsid* session fingerprints.".to_string(),
+            "Rebuilt sterile OOXML ZIP with normalized timestamps (1980-01-01), stripped docProps (core/app/custom/thumbnail), reviewer comments, VBA macros, XML DTDs, tracked deletions (<w:del>), tracked insertion authors (<w:ins>), and w:rsid* session fingerprints.".to_string(),
         ],
     ))
 }
@@ -703,7 +1034,6 @@ pub fn build_demo_docx() -> Vec<u8> {
         ("word/document.xml".to_string(), doc.as_bytes().to_vec()),
         ("word/comments.xml".to_string(), comments.as_bytes().to_vec()),
     ]);
-    // Plant a non-zero timestamp & trailing payload
     if out.len() > 14 {
         out[10] = 0x42;
         out[11] = 0x55;

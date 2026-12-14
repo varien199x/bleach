@@ -3,7 +3,7 @@ use bleach_core::demo::{
     generate_demo_text,
 };
 use bleach_core::text::inspect_and_scrub_text;
-use bleach_core::{ScrubOptions, inspect_file, sanitize_filename, scrub_file};
+use bleach_core::{ScrubOptions, inspect_file, sanitize_filename, scrub_file, verify_receipt_json};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -100,6 +100,12 @@ pub fn demo_pdf_bytes() -> Vec<u8> {
 #[wasm_bindgen]
 pub fn demo_audio_bytes() -> Vec<u8> {
     generate_demo_audio()
+}
+
+#[wasm_bindgen]
+pub fn verify_receipt_json_wasm(receipt_json: &str, expected_pubkey_b64: Option<String>) -> String {
+    let result = verify_receipt_json(receipt_json, expected_pubkey_b64.as_deref());
+    serde_json::to_string(&result).unwrap_or_else(|_| "{\"valid\":false}".to_string())
 }
 
 #[wasm_bindgen]

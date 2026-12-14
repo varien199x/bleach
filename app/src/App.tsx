@@ -47,6 +47,7 @@ export function App() {
 
   // Scrub options
   const [prnuPerturbation, setPrnuPerturbation] = useState(false);
+  const [uniformEncoder, setUniformEncoder] = useState(false);
   const [pdfNuclearFlatten, setPdfNuclearFlatten] = useState(false);
 
   // Text forensic state
@@ -299,6 +300,7 @@ export function App() {
       const { sterileBytes, result } = await bleachClient.scrubFile(rawBytes, {
         prnu_perturbation: prnuPerturbation,
         prefer_jpeg: false,
+        uniform_encoder: uniformEncoder,
         pdf_nuclear_flatten: pdfNuclearFlatten,
       });
       if (scanGenRef.current !== gen) {
@@ -322,7 +324,7 @@ export function App() {
     } finally {
       if (scanGenRef.current === gen) setBusy(false);
     }
-  }, [fileName, fileReport, pdfNuclearFlatten, prnuPerturbation, triggerDownload]);
+  }, [fileName, fileReport, pdfNuclearFlatten, prnuPerturbation, triggerDownload, uniformEncoder]);
 
   const handleRedownloadSterile = useCallback(async () => {
     const bytes = sterileFileBytesRef.current;
@@ -563,14 +565,24 @@ export function App() {
 
               <div className="action-controls">
                 {fileReport.category === 'image' && (
-                  <label className="choice">
-                    <input
-                      type="checkbox"
-                      checked={prnuPerturbation}
-                      onChange={(e) => setPrnuPerturbation(e.target.checked)}
-                    />
-                    <span>Disrupt sensor fingerprint</span>
-                  </label>
+                  <>
+                    <label className="choice">
+                      <input
+                        type="checkbox"
+                        checked={prnuPerturbation}
+                        onChange={(e) => setPrnuPerturbation(e.target.checked)}
+                      />
+                      <span>Disrupt sensor fingerprint</span>
+                    </label>
+                    <label className="choice">
+                      <input
+                        type="checkbox"
+                        checked={uniformEncoder}
+                        onChange={(e) => setUniformEncoder(e.target.checked)}
+                      />
+                      <span>Uniform quality (92)</span>
+                    </label>
+                  </>
                 )}
                 {fileReport.category === 'pdf' && (
                   <label className="choice">

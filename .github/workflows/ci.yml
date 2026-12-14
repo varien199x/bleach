@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Quarterly maintenance: bump pinned cargo-deny version (last checked 2026-12-14)
+  CARGO_DENY_VERSION: "0.22.3"
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -20,20 +24,25 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy
 
-      - name: Install wasm-bindgen-cli (exact guest match)
-        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Install wasm-bindgen-cli (exact guest match) & pinned cargo-deny
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          cargo install --locked "cargo-deny@${CARGO_DENY_VERSION}"
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
-      - name: Assert wasm-bindgen host == guest version
+      - name: Assert wasm-bindgen host == Cargo.lock resolved guest version
         run: node scripts/check-wasm-bindgen.mjs
+
+      - name: Run cargo-deny (advisories, licenses, sources)
+        run: cargo deny check advisories licenses sources
 
       - name: Run Rust workspace tests & strict clippy
         run: |
-          cargo test --locked --workspace
+          cargo test --locked --workspace --release
           cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Build WASM, CLI, and web app (--locked)

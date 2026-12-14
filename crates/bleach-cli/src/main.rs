@@ -3,11 +3,18 @@ use bleach_core::demo::{
     generate_demo_text,
 };
 use bleach_core::text::inspect_and_scrub_text;
-use bleach_core::{ScrubOptions, Severity, inspect_file, sanitize_filename, scrub_file};
+use bleach_core::{
+    BATCH_RECEIPT_SCHEMA_V2, BatchReceiptBundle, ScrubOptions, Severity, SkippedEntry,
+    build_commit_str, compute_batch_manifest_sha256, inspect_file, parse_ed25519_secret_key,
+    sanitize_filename, scrub_file_with_key, verify_receipt_json,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+const MAX_BATCH_RECURSION_DEPTH: usize = 4;
 
 #[derive(Parser)]
 #[command(
@@ -31,28 +38,55 @@ enum Commands {
         json: bool,
     },
     /// Rebuild a sterile copy of a file (or directory with --batch) and verify 0 surviving artifacts
+    #[command(
+        after_help = "BATCH & INTERRUPT SEMANTICS:\n  Entries are processed in deterministic sorted order. Symlinks are skipped unless --follow-links\n  is passed, and traversal is non-recursive unless --recursive (max depth 4) is passed. Existing\n  files in --out are never overwritten (deduped with -1, -2 suffixes). Interrupting with Ctrl-C\n  leaves already-written clean files intact and omits the final batch receipt manifest."
+    )]
     Scrub {
         /// Input file path (or directory when --batch is set)
         file: PathBuf,
         /// Output file path (or output directory when --batch is set)
         #[arg(short, long)]
         out: Option<PathBuf>,
-        /// Process all supported files inside the given directory
+        /// Process all supported files inside the given directory (non-recursive unless --recursive)
         #[arg(long)]
         batch: bool,
-        /// Write an auditable JSON scrub receipt (`bleach.receipt.v1`) to this path
+        /// Batch mode: recurse into subdirectories up to depth 4 (off by default)
+        #[arg(long)]
+        recursive: bool,
+        /// Batch mode: follow symlinks (skipped by default for safety)
+        #[arg(long)]
+        follow_links: bool,
+        /// Write an Ed25519-signed JSON receipt (`bleach.receipt.v2` or batch bundle) to this path
         #[arg(long)]
         receipt: Option<PathBuf>,
+        /// Path to a 32-byte Ed25519 secret key (raw, hex, or base64) for receipt signing (ephemeral CSPRNG key if omitted)
+        #[arg(long)]
+        receipt_key: Option<PathBuf>,
         /// Images: apply CSPRNG-seeded ±2 LSB perturbation to disrupt PRNU/perceptual hashes
         #[arg(long)]
         prnu: bool,
         /// Images: force JPEG output
         #[arg(long)]
         jpeg: bool,
+        /// Images: force deterministic JPEG quality 92 instead of CSPRNG-jittered quality (85–97)
+        #[arg(long)]
+        uniform_encoder: bool,
         /// PDFs: nuclear flatten into minimal single-revision Helvetica PDF
         #[arg(long)]
         nuclear: bool,
         /// Output full verification JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a tamper-evident Ed25519 scrub receipt (`bleach.receipt.v2`)
+    Receipt {
+        /// Path to receipt JSON file to verify
+        #[arg(long)]
+        verify: PathBuf,
+        /// Optional expected base64 Ed25519 public key to pin identity (otherwise verifies against embedded public_key_b64)
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Print verification result as JSON
         #[arg(long)]
         json: bool,
     },
@@ -92,6 +126,116 @@ fn severity_tag(s: Severity) -> &'static str {
         Severity::Warning => "WARN",
         Severity::Info => "INFO",
     }
+}
+
+fn load_receipt_key(path: Option<&Path>) -> Result<Option<[u8; 32]>, String> {
+    let Some(p) = path else {
+        return Ok(None);
+    };
+    let raw = fs::read(p).map_err(|e| format!("failed to read receipt key {}: {e}", p.display()))?;
+    let seed = parse_ed25519_secret_key(&raw).map_err(|e| e.to_string())?;
+    Ok(Some(seed))
+}
+
+fn dedupe_output_path(out_dir: &Path, clean_filename: &str) -> (PathBuf, String) {
+    let candidate = out_dir.join(clean_filename);
+    if !candidate.exists() {
+        return (candidate, clean_filename.to_string());
+    }
+    let (stem, ext) = match clean_filename.rfind('.') {
+        Some(idx) if idx > 0 => (&clean_filename[..idx], &clean_filename[idx..]),
+        _ => (clean_filename, ""),
+    };
+    for n in 1u32..=10_000 {
+        let name = format!("{stem}-{n}{ext}");
+        let path = out_dir.join(&name);
+        if !path.exists() {
+            return (path, name);
+        }
+    }
+    (candidate, clean_filename.to_string())
+}
+
+fn collect_batch_files(
+    dir: &Path,
+    recursive: bool,
+    follow_links: bool,
+    depth: usize,
+    files: &mut Vec<PathBuf>,
+    skipped: &mut Vec<SkippedEntry>,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?
+        .filter_map(|res| res.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let basename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        let sym_meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                let reason = if e.kind() == ErrorKind::PermissionDenied {
+                    "permission_denied".to_string()
+                } else {
+                    format!("io_error: {e}")
+                };
+                skipped.push(SkippedEntry { basename, reason });
+                continue;
+            }
+        };
+
+        if sym_meta.file_type().is_symlink() && !follow_links {
+            skipped.push(SkippedEntry {
+                basename,
+                reason: "symlink_skipped".to_string(),
+            });
+            continue;
+        }
+
+        let target_meta = if sym_meta.file_type().is_symlink() {
+            match fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    skipped.push(SkippedEntry {
+                        basename,
+                        reason: format!("broken_symlink: {e}"),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            sym_meta
+        };
+
+        if target_meta.is_dir() {
+            if recursive {
+                if depth < MAX_BATCH_RECURSION_DEPTH {
+                    collect_batch_files(&path, recursive, follow_links, depth + 1, files, skipped)?;
+                } else {
+                    skipped.push(SkippedEntry {
+                        basename,
+                        reason: format!("recursion depth cap ({MAX_BATCH_RECURSION_DEPTH}) exceeded"),
+                    });
+                }
+            } else {
+                skipped.push(SkippedEntry {
+                    basename,
+                    reason: "directory_skipped_non_recursive".to_string(),
+                });
+            }
+            continue;
+        }
+        if target_meta.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// Returns ExitCode::SUCCESS (0) when verified clean, ExitCode::from(2) when residual findings remain.
@@ -144,17 +288,23 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             file,
             out,
             batch,
+            recursive,
+            follow_links,
             receipt,
+            receipt_key,
             prnu,
             jpeg,
+            uniform_encoder,
             nuclear,
             json,
         } => {
             let opts = ScrubOptions {
                 prnu_perturbation: prnu,
                 prefer_jpeg: jpeg,
+                uniform_encoder,
                 pdf_nuclear_flatten: nuclear,
             };
+            let secret_key = load_receipt_key(receipt_key.as_deref())?;
 
             if batch {
                 if !file.is_dir() {
@@ -163,29 +313,72 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 let out_dir = out.unwrap_or_else(|| file.join("bleach-clean"));
                 fs::create_dir_all(&out_dir)
                     .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+
+                let mut files = Vec::new();
+                let mut skipped_entries = Vec::new();
+                collect_batch_files(
+                    &file,
+                    recursive,
+                    follow_links,
+                    0,
+                    &mut files,
+                    &mut skipped_entries,
+                )?;
+                files.sort();
+
                 let mut receipts = Vec::new();
                 let mut any_residual = false;
 
-                for entry in fs::read_dir(&file).map_err(|e| e.to_string())? {
-                    let entry = entry.map_err(|e| e.to_string())?;
-                    let path = entry.path();
-                    if !path.is_file() {
-                        continue;
-                    }
+                for path in files {
+                    let basename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+
                     let bytes = match fs::read(&path) {
                         Ok(b) => b,
-                        Err(_) => continue,
+                        Err(e) => {
+                            let reason = if e.kind() == ErrorKind::PermissionDenied {
+                                "permission_denied".to_string()
+                            } else {
+                                format!("io_error: {e}")
+                            };
+                            if !json {
+                                eprintln!("[SKIP] {basename} — {reason}");
+                            }
+                            skipped_entries.push(SkippedEntry { basename, reason });
+                            continue;
+                        }
                     };
-                    match scrub_file(&bytes, opts) {
+
+                    // Pre-determine deduped output filename so receipt records exact final basename
+                    let pre_fmt = bleach_core::detect_format(&bytes);
+                    let tentative_ext = if opts.prefer_jpeg && pre_fmt.category() == "image" {
+                        "jpg"
+                    } else if matches!(pre_fmt, bleach_core::FileFormat::Webp | bleach_core::FileFormat::Tiff) {
+                        "png"
+                    } else {
+                        pre_fmt.extension()
+                    };
+                    let clean_name = sanitize_filename(&basename, tentative_ext);
+                    let (target, final_name) = dedupe_output_path(&out_dir, &clean_name);
+
+                    match scrub_file_with_key(&bytes, opts, secret_key, Some(final_name.clone())) {
                         Ok((sterile, result)) => {
-                            let fname = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("file");
-                            let target =
-                                out_dir.join(sanitize_filename(fname, &result.output_extension));
-                            fs::write(&target, &sterile).map_err(|e| {
-                                format!("failed to write {}: {e}", target.display())
+                            // If output extension differed, re-dedupe safely
+                            let final_target = if target
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                != Some(result.output_extension.as_str())
+                            {
+                                let alt = sanitize_filename(&basename, &result.output_extension);
+                                dedupe_output_path(&out_dir, &alt).0
+                            } else {
+                                target
+                            };
+                            fs::write(&final_target, &sterile).map_err(|e| {
+                                format!("failed to write {}: {e}", final_target.display())
                             })?;
                             if !result.verified_clean {
                                 any_residual = true;
@@ -193,9 +386,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                             if !json {
                                 println!(
                                     "[{}] {} -> {} (removed {}, surviving {})",
-                                    if result.verified_clean { "CLEAN" } else { "PARTIAL" },
+                                    if result.verified_clean {
+                                        "CLEAN"
+                                    } else {
+                                        "PARTIAL"
+                                    },
                                     path.display(),
-                                    target.display(),
+                                    final_target.display(),
                                     result.removed_findings,
                                     result.total_post_scrub_findings
                                 );
@@ -204,21 +401,39 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         }
                         Err(err) => {
                             if !json {
-                                eprintln!("[SKIP] {} — {err}", path.display());
+                                eprintln!("[SKIP] {basename} — {err}");
                             }
+                            skipped_entries.push(SkippedEntry {
+                                basename,
+                                reason: err.to_string(),
+                            });
                         }
                     }
                 }
+
+                let manifest_sha =
+                    compute_batch_manifest_sha256(&receipts).map_err(|e| e.to_string())?;
+                let bundle = BatchReceiptBundle {
+                    schema: BATCH_RECEIPT_SCHEMA_V2.to_string(),
+                    tool: "BLEACH".to_string(),
+                    tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                    build_commit: build_commit_str(),
+                    receipts,
+                    skipped_entries,
+                    receipts_manifest_sha256: manifest_sha,
+                };
+
                 if let Some(r_path) = receipt {
-                    let body = serde_json::to_string_pretty(&receipts)
-                        .map_err(|e| e.to_string())?;
-                    fs::write(&r_path, body)
-                        .map_err(|e| format!("failed to write receipt {}: {e}", r_path.display()))?;
+                    let body =
+                        serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+                    fs::write(&r_path, body).map_err(|e| {
+                        format!("failed to write receipt {}: {e}", r_path.display())
+                    })?;
                 }
                 if json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&receipts).map_err(|e| e.to_string())?
+                        serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?
                     );
                 }
                 return Ok(if any_residual {
@@ -230,14 +445,24 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 
             let bytes =
                 fs::read(&file).map_err(|e| format!("failed to read {}: {e}", file.display()))?;
-            let (sterile, result) = scrub_file(&bytes, opts).map_err(|e| e.to_string())?;
+            let fname = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file");
+            let pre_ext = bleach_core::detect_format(&bytes).extension();
+            let provisional_name = out
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| sanitize_filename(fname, pre_ext));
+
+            let (sterile, result) =
+                scrub_file_with_key(&bytes, opts, secret_key, Some(provisional_name))
+                    .map_err(|e| e.to_string())?;
             let out_path = match out {
                 Some(p) => p,
                 None => {
-                    let fname = file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("file");
                     let clean_name = sanitize_filename(fname, &result.output_extension);
                     file.parent()
                         .unwrap_or_else(|| Path::new("."))
@@ -247,8 +472,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             fs::write(&out_path, &sterile)
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
             if let Some(r_path) = receipt {
-                let body = serde_json::to_string_pretty(&result.receipt)
-                    .map_err(|e| e.to_string())?;
+                let body =
+                    serde_json::to_string_pretty(&result.receipt).map_err(|e| e.to_string())?;
                 fs::write(&r_path, body)
                     .map_err(|e| format!("failed to write receipt {}: {e}", r_path.display()))?;
             }
@@ -276,12 +501,44 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     result.sterile_bytes,
                     -result.bytes_removed
                 );
-                println!("  SHA-256: {}", result.sterile_sha256);
+                println!(
+                    "  SHA-256: {} | Receipt Key: {} ({})",
+                    result.sterile_sha256,
+                    result.receipt.signature.key_id,
+                    result.receipt.signature.key_mode
+                );
             }
             Ok(if result.verified_clean {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(2)
+            })
+        }
+        Commands::Receipt {
+            verify,
+            pubkey,
+            json,
+        } => {
+            let content = fs::read_to_string(&verify)
+                .map_err(|e| format!("failed to read receipt {}: {e}", verify.display()))?;
+            let res = verify_receipt_json(&content, pubkey.as_deref());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else if res.valid {
+                println!(
+                    "RECEIPT VALID ({}) | key_id={} ({}) | canonical_sha256={}",
+                    res.schema, res.key_id, res.key_mode, res.canonical_sha256
+                );
+            } else {
+                eprintln!("RECEIPT INVALID: {}", res.reason);
+            }
+            Ok(if res.valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             })
         }
         Commands::Text {

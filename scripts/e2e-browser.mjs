@@ -124,6 +124,43 @@ async function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * Hand-rolled PNG IHDR width/height parser (zero deps) + byte-length guard.
+ * Converts 1x1 stub or blank screenshots from silent failures into CI errors.
+ */
+function parsePngIhdrDimensions(buf, label) {
+  if (buf.byteLength < 24 || !buf.subarray(0, 8).equals(PNG_MAGIC)) {
+    throw new Error(`Screenshot "${label}" is not a valid PNG (bytes=${buf.byteLength})`);
+  }
+  const chunkType = buf.subarray(12, 16).toString('ascii');
+  if (chunkType !== 'IHDR') {
+    throw new Error(`Screenshot "${label}" missing leading IHDR chunk (found "${chunkType}")`);
+  }
+  return {
+    width: buf.readUInt32BE(16),
+    height: buf.readUInt32BE(20),
+  };
+}
+
+function saveAndValidateScreenshot(label, filePath, base64Data, { minWidth, minHeight, minBytes = 20_000 }) {
+  const buf = Buffer.from(base64Data, 'base64');
+  const { width, height } = parsePngIhdrDimensions(buf, label);
+  if (buf.byteLength <= minBytes) {
+    throw new Error(
+      `Screenshot "${label}" failed byte-size gate: ${buf.byteLength} bytes (must be > ${minBytes})`,
+    );
+  }
+  if (width < minWidth || height < minHeight) {
+    throw new Error(
+      `Screenshot "${label}" failed dimension gate: ${width}x${height} (must be >= ${minWidth}x${minHeight})`,
+    );
+  }
+  writeFileSync(filePath, buf);
+  return { label, bytes: buf.byteLength, width, height };
+}
+
 async function run() {
   if (!existsSync(join(DIST_DIR, 'index.html'))) {
     throw new Error('app/dist/index.html missing; run npm run build first');
@@ -227,9 +264,18 @@ async function run() {
       );
     }
 
+    const screenshotMeta = [];
+
     // Capture Landing Desktop screenshot
     const landingShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(join(SCREENSHOT_DIR, 'bleach-landing.png'), Buffer.from(landingShot.data, 'base64'));
+    screenshotMeta.push(
+      saveAndValidateScreenshot(
+        'bleach-landing',
+        join(SCREENSHOT_DIR, 'bleach-landing.png'),
+        landingShot.data,
+        { minWidth: 801, minHeight: 601 },
+      ),
+    );
 
     // 1. Click Photo sample link
     await cdp.eval(`(() => {
@@ -274,7 +320,14 @@ async function run() {
     }
 
     const photoShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
-    writeFileSync(join(SCREENSHOT_DIR, 'bleach-photo-dev.png'), Buffer.from(photoShot.data, 'base64'));
+    screenshotMeta.push(
+      saveAndValidateScreenshot(
+        'bleach-photo-dev',
+        join(SCREENSHOT_DIR, 'bleach-photo-dev.png'),
+        photoShot.data,
+        { minWidth: 801, minHeight: 601 },
+      ),
+    );
 
     // 2. Return to clean landing via New, close Dev View, click Text sample
     await cdp.eval(`(() => {
@@ -296,7 +349,14 @@ async function run() {
       throw new Error('Sample Text failed to decode LEAK-ID:ENG-4092 / CANARY#77 or show clean output');
     }
     const textShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
-    writeFileSync(join(SCREENSHOT_DIR, 'bleach-text-xray.png'), Buffer.from(textShot.data, 'base64'));
+    screenshotMeta.push(
+      saveAndValidateScreenshot(
+        'bleach-text-xray',
+        join(SCREENSHOT_DIR, 'bleach-text-xray.png'),
+        textShot.data,
+        { minWidth: 801, minHeight: 601 },
+      ),
+    );
 
     // 3. Test PDF + DOCX + Audio roundtrips in live browser
     for (const label of ['PDF', 'DOCX', 'Audio']) {
@@ -345,7 +405,14 @@ async function run() {
       throw new Error('Horizontal overflow detected on mobile 390x844 viewport');
     }
     const mobileShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-    writeFileSync(join(SCREENSHOT_DIR, 'bleach-mobile.png'), Buffer.from(mobileShot.data, 'base64'));
+    screenshotMeta.push(
+      saveAndValidateScreenshot(
+        'bleach-mobile',
+        join(SCREENSHOT_DIR, 'bleach-mobile.png'),
+        mobileShot.data,
+        { minWidth: 780, minHeight: 1200 },
+      ),
+    );
 
     // 5. Adversarial test A: Fake-extension HTML/SVG polyglot renamed `.jpg` MUST fail magic-byte sniff & create 0 previews
     await cdp.eval(`(() => {
@@ -438,12 +505,7 @@ async function run() {
           storageCheck,
           desktopOverflowPhoto,
           mobileOverflow,
-          screenshots: [
-            'docs/screenshots/bleach-landing.png',
-            'docs/screenshots/bleach-photo-dev.png',
-            'docs/screenshots/bleach-text-xray.png',
-            'docs/screenshots/bleach-mobile.png',
-          ],
+          screenshots: screenshotMeta,
         },
         null,
         2,

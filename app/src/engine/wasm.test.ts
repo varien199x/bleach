@@ -1,5 +1,7 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   generateDemoAudioWasm,
@@ -12,6 +14,7 @@ import {
   inspectTextWasm,
   sanitizeFilenameWasm,
   scrubFileWasm,
+  verifyReceiptJsonWasm,
 } from './wasm';
 
 const EXPECTED_CSP =
@@ -101,7 +104,79 @@ describe('BLEACH WebAssembly forensic engine', () => {
     });
     expect(result.verified_clean).toBe(true);
     expect(result.total_post_scrub_findings).toBe(0);
-    expect(result.receipt.schema).toBe('bleach.receipt.v1');
+    expect(result.receipt.schema).toBe('bleach.receipt.v2');
+    expect(result.receipt.signature.alg).toBe('Ed25519');
+    expect(result.receipt.signature.key_mode).toBe('ephemeral');
+
+    // Verify signed receipt roundtrip + 1-byte tamper detection in WASM
+    const receiptJson = JSON.stringify(result.receipt);
+    const verified = verifyReceiptJsonWasm(receiptJson);
+    expect(verified.valid).toBe(true);
+    expect(verified.key_id).toBe(result.receipt.signature.key_id);
+
+    const tampered = {
+      ...result.receipt,
+      output_sha256: `${result.receipt.output_sha256.startsWith('0') ? '1' : '0'}${result.receipt.output_sha256.slice(1)}`,
+    };
+    const rejected = verifyReceiptJsonWasm(JSON.stringify(tampered));
+    expect(rejected.valid).toBe(false);
+    expect(rejected.reason).toContain('Ed25519 signature mismatch');
+  });
+
+  it('supports deterministic JPEG quality (92) via uniform_encoder option', () => {
+    const img = generateDemoImageWasm();
+    const { result } = scrubFileWasm(img, {
+      prnu_perturbation: false,
+      prefer_jpeg: true,
+      uniform_encoder: true,
+      pdf_nuclear_flatten: false,
+    });
+    expect(result.verified_clean).toBe(true);
+    expect(result.notes.some((n) => n.includes('deterministic quality (92)'))).toBe(true);
+  });
+
+  it('check-wasm-bindgen.mjs parses table/bare Cargo.toml + Cargo.lock and exits 1 with actionable hint on mismatch', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bleach-bindgen-test-'));
+    try {
+      const tomlPath = join(dir, 'Cargo.toml');
+      const lockPath = join(dir, 'Cargo.lock');
+      writeFileSync(
+        tomlPath,
+        '[workspace.dependencies]\nwasm-bindgen = { version = "^0.2.120", features = ["serde-serialize"] }\n',
+      );
+      writeFileSync(
+        lockPath,
+        '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.130"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n',
+      );
+      const script = resolve('..', 'scripts', 'check-wasm-bindgen.mjs');
+
+      // Mismatch -> exit 1 with actionable install command
+      const failRun = spawnSync(process.execPath, [script], {
+        env: {
+          ...process.env,
+          BLEACH_CARGO_TOML: tomlPath,
+          BLEACH_CARGO_LOCK: lockPath,
+          BLEACH_BINDGEN_VERSION: 'wasm-bindgen 0.2.129',
+        },
+        encoding: 'utf8',
+      });
+      expect(failRun.status).toBe(1);
+      expect(failRun.stderr).toContain('run cargo install wasm-bindgen-cli --version 0.2.130 --locked');
+
+      // Exact Cargo.lock match -> exit 0
+      const okRun = spawnSync(process.execPath, [script], {
+        env: {
+          ...process.env,
+          BLEACH_CARGO_TOML: tomlPath,
+          BLEACH_CARGO_LOCK: lockPath,
+          BLEACH_BINDGEN_VERSION: 'wasm-bindgen 0.2.130',
+        },
+        encoding: 'utf8',
+      });
+      expect(okRun.status).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('sanitizes BiDi, path traversal, and OS-reserved filenames safely', () => {

@@ -1,0 +1,89 @@
+name: Nightly Maintenance & Coverage Fuzzing
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Max seconds per libFuzzer target (default 900; use 60 for smoke runs)"
+        required: false
+        default: "900"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # Quarterly maintenance: bump pinned cargo-deny version (last checked 2026-12-14)
+  CARGO_DENY_VERSION: "0.22.3"
+
+jobs:
+  coverage-fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fuzz_pdf, fuzz_image_exif, fuzz_ooxml, fuzz_text]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust nightly toolchain (required for libFuzzer + ASan)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+
+      - name: Build coverage-guided fuzz target (${{ matrix.target }})
+        working-directory: crates/bleach-fuzz
+        run: cargo +nightly fuzz build --fuzz-dir . "${{ matrix.target }}"
+
+      - name: Run libFuzzer (${{ matrix.target }})
+        id: fuzz
+        working-directory: crates/bleach-fuzz
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '900' }}
+        run: |
+          mkdir -p "corpus/${{ matrix.target }}" "artifacts/${{ matrix.target }}"
+          cargo +nightly fuzz run --fuzz-dir . "${{ matrix.target }}" "corpus/${{ matrix.target }}" -- \
+            -max_total_time="${FUZZ_SECONDS}" \
+            -rss_limit_mb=4096 \
+            -timeout=25 \
+            -artifact_prefix="artifacts/${{ matrix.target }}/"
+
+      - name: Upload crash / timeout artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: |
+            crates/bleach-fuzz/artifacts/${{ matrix.target }}
+            crates/bleach-fuzz/corpus/${{ matrix.target }}
+          if-no-files-found: warn
+
+  regression-and-supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install pinned cargo-deny
+        run: cargo install --locked "cargo-deny@${CARGO_DENY_VERSION}"
+
+      - name: Run full cargo-deny sweep (advisories, licenses, bans, sources)
+        run: cargo deny check advisories licenses bans sources
+
+      - name: Run deterministic mutation regression suite (release)
+        run: cargo test --locked --release -p bleach-core --test forensics_tests deterministic_mutation_fuzz_1500_cases_never_panic_and_enforce_zero_survivors -- --nocapture
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Full npm audit (including devDependencies at high severity)
+        run: npm --prefix app audit --audit-level=high

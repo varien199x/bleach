@@ -1,0 +1,4 @@
+INTERNAL BRIEFING — Q4 Security󠀁󠁌󠁅󠁁󠁋󠀭󠁉󠁄󠀺󠁅󠁎󠁇󠀭󠀴󠀰󠀹󠀲󠁿 Audit
+
+All engineering leads must rеview the cоnfidential​‌​​​​‌‌​‌​​​​​‌​‌​​‌‌‌​​‌​​​​​‌​‌​‌​​‌​​‌​‌‌​​‌​​‌​​​‌‌​​‌‌​‌‌‌​​‌‌​‌‌‌ rollout schеdule before Friday at 14:00 UTC.
+Attached artifact: ‪release-manifest.pdf‬ (do not forward externally).

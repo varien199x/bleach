@@ -1,0 +1,42 @@
+[package]
+name = "bleach-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+bleach-core = { path = "../bleach-core" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "fuzz_pdf"
+path = "fuzz_targets/fuzz_pdf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_image_exif"
+path = "fuzz_targets/fuzz_image_exif.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ooxml"
+path = "fuzz_targets/fuzz_ooxml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_text"
+path = "fuzz_targets/fuzz_text.rs"
+test = false
+doc = false
+bench = false
