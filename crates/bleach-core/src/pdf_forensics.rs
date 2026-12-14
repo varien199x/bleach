@@ -1147,30 +1147,27 @@ fn extract_visible_text_lines(objects: &[PdfObject], budget: &mut DecompressBudg
     lines
 }
 
-fn escape_pdf_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn encode_pdf_hex_string(s: &str) -> String {
+    let mut bytes = Vec::with_capacity(s.len());
     for ch in s.chars() {
         if ch.is_ascii() && (' '..='~').contains(&ch) {
-            match ch {
-                '(' | ')' | '\\' => {
-                    out.push('\\');
-                    out.push(ch);
-                }
-                _ => out.push(ch),
-            }
+            bytes.push(ch as u8);
         }
     }
-    out
+    hex::encode_upper(&bytes)
 }
 
 fn build_nuclear_flattened_pdf(lines: &[String]) -> Vec<u8> {
+    // Emit PDF hex strings (`<HEX> Tj`) so extracted source text can never smuggle raw PDF
+    // syntax tokens (`/Annots`, `/JS`, `/URI`, `%%EOF`, `stream`, `endstream`, `endobj`)
+    // into the synthesized page content stream.
     let mut content = String::from("BT\n/F1 11 Tf\n54 740 Td\n15 TL\n");
     for (idx, line) in lines.iter().take(44).enumerate() {
-        let safe = escape_pdf_literal(&sanitize_display_string(line, 92));
+        let hex_line = encode_pdf_hex_string(&sanitize_display_string(line, 92));
         if idx == 0 {
-            content.push_str(&format!("({safe}) Tj\n"));
+            content.push_str(&format!("<{hex_line}> Tj\n"));
         } else {
-            content.push_str(&format!("T* ({safe}) Tj\n"));
+            content.push_str(&format!("T* <{hex_line}> Tj\n"));
         }
     }
     content.push_str("ET\n");

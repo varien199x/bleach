@@ -1132,3 +1132,57 @@ fn jpeg_quality_spread_widened_and_uniform_encoder_override() {
         );
     }
 }
+
+#[test]
+fn libfuzzer_discovered_regressions_are_fixed() {
+    // 1. XMP summary with multi-byte UTF-8 replacement chars crossing byte offset 140 must never panic
+    let mut xmp_jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    let mut xmp_payload = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><dc:creator>".to_vec();
+    xmp_payload.extend(std::iter::repeat_n(0xFFu8, 220));
+    xmp_payload.extend_from_slice(b"</dc:creator></x:xmpmeta>");
+    let seg_len = (xmp_payload.len() + 2) as u16;
+    xmp_jpg.extend_from_slice(&seg_len.to_be_bytes());
+    xmp_jpg.extend_from_slice(&xmp_payload);
+    xmp_jpg.extend_from_slice(&[0xFF, 0xD9]);
+    let _ = inspect_file(&xmp_jpg);
+
+    // 2. MP3 with `Info` before Xing/Info side-info offset must be consistent between inspect & scrub
+    let mp3_bytes: Vec<u8> = vec![
+        0xff, 0xff, 0xff, 0xff, 0x49, 0x6e, 0x66, 0x6f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x4b, 0xff, 0x50, 0xeb, 0x80, 0xcc, 0x1e,
+        0x5b, 0x06, 0x32, 0x18, 0x63, 0x08, 0xf4, 0xfb, 0xb8, 0xff, 0x4b, 0xff, 0x50, 0xeb, 0x80,
+        0xcc, 0x1e, 0x5b, 0x06, 0x32, 0x18, 0x63, 0x08, 0xf4, 0xfb, 0xb8, 0xeb,
+    ];
+    if let Ok((_, res)) = scrub_file(&mp3_bytes, ScrubOptions::default()) {
+        assert_eq!(res.surviving_findings, 0);
+    }
+
+    // 3. Text dominance-flip & invisible-bridge idempotency (`rе~~\0е~\0` and `a\u{200B}е`)
+    for sample in ["r\u{0435}~~\0\u{0435}~\0", "a\u{200B}\u{0435}", "a\0\u{0435}"] {
+        let pass1 = inspect_and_scrub_text(sample).expect("pass 1");
+        let pass2 = inspect_and_scrub_text(&pass1.sterile_text).expect("pass 2");
+        assert_eq!(
+            pass2.stats.total_artifacts, 0,
+            "sterile text must be strictly idempotent for {sample:?}, got {:?}",
+            pass2.findings
+        );
+    }
+
+    // 4. PDF nuclear flatten must hex-encode text so extracted `/Annots` / `/JS` text cannot re-trigger inspect_pdf
+    let pdf_with_keyword_text = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n\
+4 0 obj\n<< /Length 42 >>\nstream\nBT (/Annots /JavaScript /URI %%EOF) Tj ET\nendstream\nendobj\n\
+trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+    let (_, pdf_res) = scrub_file(
+        pdf_with_keyword_text,
+        ScrubOptions {
+            pdf_nuclear_flatten: true,
+            ..ScrubOptions::default()
+        },
+    )
+    .expect("nuclear flatten keyword pdf");
+    assert_eq!(pdf_res.surviving_findings, 0);
+    assert!(pdf_res.verified_clean);
+}

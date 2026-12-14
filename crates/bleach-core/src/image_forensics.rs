@@ -372,8 +372,7 @@ fn extract_xmp_summary(xml: &str) -> String {
     let mut parts = Vec::new();
     for key in keys {
         if let Some(idx) = xml.find(key) {
-            let tail = &xml[idx..xml.len().min(idx + 140)];
-            let snippet = sanitize_display_string(tail, 100);
+            let snippet = sanitize_display_string(&xml[idx..], 100);
             parts.push(snippet);
             if parts.len() >= 3 {
                 break;

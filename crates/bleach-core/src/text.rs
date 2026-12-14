@@ -224,36 +224,76 @@ fn is_cyrillic_or_greek(ch: char) -> bool {
     (0x0370..=0x03FF).contains(&cp) || (0x0400..=0x052F).contains(&cp)
 }
 
-/// Single-pass O(N) precomputation identifying every character belonging to a mixed-script
-/// or Latin-context confusable word, preventing O(N^2) worst-case thrashing on adversarial inputs.
-fn compute_homoglyph_mask(chars: &[char], latin_dominant: bool) -> Vec<bool> {
+/// Fixed-point O(N) precomputation identifying every character belonging to a mixed-script
+/// or Latin-context confusable word. Skips stripped invisible/control characters as transparent
+/// word glue and runs at most 2 linear passes so `scrub(scrub(x)) == scrub(x)` is guaranteed
+/// even when normalizing mixed-script words flips document-level Latin dominance.
+fn compute_homoglyph_mask(chars: &[char]) -> Vec<bool> {
     let n = chars.len();
     let mut mask = vec![false; n];
-    let mut i = 0usize;
-    while i < n {
-        if !chars[i].is_alphabetic() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut has_ascii_latin = false;
-        let mut all_confusable = true;
-        while i < n && chars[i].is_alphabetic() {
-            let c = chars[i];
-            if c.is_ascii_alphabetic() {
-                has_ascii_latin = true;
-                all_confusable = false;
-            } else if confusable_to_latin(c).is_none() {
-                all_confusable = false;
+
+    // Build surviving-character view: skip characters that are unconditionally stripped to empty,
+    // and treat unconditional ASCII replacements (fullwidth/math-alphanumeric) as their ASCII char
+    // so word boundaries & script dominance match the post-scrub sterile output identically.
+    let mut surviving: Vec<(usize, char)> = Vec::with_capacity(n);
+    for (idx, &ch) in chars.iter().enumerate() {
+        if let Some(c) = classify_char(ch, false) {
+            match c.replacement {
+                None => continue, // stripped invisible/control char -> transparent glue
+                Some(rep) => surviving.push((idx, rep)),
             }
-            i += 1;
+        } else {
+            surviving.push((idx, ch));
         }
-        if has_ascii_latin || (latin_dominant && all_confusable) {
-            for idx in start..i {
-                if confusable_to_latin(chars[idx]).is_some() {
-                    mask[idx] = true;
+    }
+
+    let mut latin_count = surviving
+        .iter()
+        .filter(|(_, c)| c.is_ascii_alphabetic())
+        .count();
+    let mut cyr_grk_count = surviving
+        .iter()
+        .filter(|(_, c)| is_cyrillic_or_greek(*c))
+        .count();
+
+    for _pass in 0..2 {
+        let latin_dominant = latin_count >= cyr_grk_count && latin_count > 0;
+        let mut newly_marked = 0usize;
+        let m = surviving.len();
+        let mut i = 0usize;
+        while i < m {
+            if !surviving[i].1.is_alphabetic() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut has_ascii_latin = false;
+            let mut all_confusable = true;
+            while i < m && surviving[i].1.is_alphabetic() {
+                let (orig_idx, c) = surviving[i];
+                if c.is_ascii_alphabetic() || mask[orig_idx] {
+                    has_ascii_latin = true;
+                    all_confusable = false;
+                } else if confusable_to_latin(c).is_none() {
+                    all_confusable = false;
+                }
+                i += 1;
+            }
+            if has_ascii_latin || (latin_dominant && all_confusable) {
+                for &(orig_idx, c) in &surviving[start..i] {
+                    if !mask[orig_idx] && confusable_to_latin(c).is_some() {
+                        mask[orig_idx] = true;
+                        newly_marked += 1;
+                        latin_count += 1;
+                        if is_cyrillic_or_greek(c) {
+                            cyr_grk_count = cyr_grk_count.saturating_sub(1);
+                        }
+                    }
                 }
             }
+        }
+        if newly_marked == 0 {
+            break;
         }
     }
     mask
@@ -701,10 +741,7 @@ pub fn inspect_and_scrub_text(input: &str) -> Result<TextReport, BleachError> {
     }
 
     let chars: Vec<char> = input.chars().collect();
-    let latin_count = chars.iter().filter(|c| c.is_ascii_alphabetic()).count();
-    let cyr_grk_count = chars.iter().filter(|c| is_cyrillic_or_greek(**c)).count();
-    let latin_dominant = latin_count >= cyr_grk_count && latin_count > 0;
-    let homoglyph_mask = compute_homoglyph_mask(&chars, latin_dominant);
+    let homoglyph_mask = compute_homoglyph_mask(&chars);
 
     let mut findings = Vec::new();
     let mut tokens: Vec<TextToken> = Vec::new();

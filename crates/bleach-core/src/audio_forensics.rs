@@ -545,7 +545,7 @@ fn inspect_mp3(
         tag_iter += 1;
     }
 
-    // 2. LAME / Xing / Info encoder fingerprint inside first verified MPEG frame
+    // 2. LAME / Xing / Info encoder fingerprint inside verified Xing/Info header region of first MPEG frame
     let mut frame_pos = audio_start;
     while frame_pos + 4 <= data.len() && frame_pos < audio_start + 2048 {
         if is_valid_mpeg_frame_header(data, frame_pos) {
@@ -553,40 +553,44 @@ fn inspect_mp3(
         }
         frame_pos += 1;
     }
-    let scan_end = frame_pos.saturating_add(512).min(data.len());
-    if scan_end > frame_pos && is_valid_mpeg_frame_header(data, frame_pos) {
-        let head = &data[frame_pos..scan_end];
-        for marker in [
-            b"LAME".as_slice(),
-            b"Xing".as_slice(),
-            b"Info".as_slice(),
-            b"Lavf".as_slice(),
-        ] {
-            if let Some(rel) = head.windows(marker.len()).position(|w| w == marker) {
-                let off = frame_pos + rel;
-                let snippet = sanitize_display_string(
-                    &String::from_utf8_lossy(&data[off..off.saturating_add(24).min(data.len())]),
-                    32,
-                );
-                *seq += 1;
-                if !summary_tags.iter().any(|t| t == "ENCODER TAG") {
-                    summary_tags.push("ENCODER TAG".to_string());
+    if frame_pos + 4 <= data.len() && is_valid_mpeg_frame_header(data, frame_pos) {
+        let xing_off = xing_offset_in_frame(&data[frame_pos..]);
+        let scan_start = frame_pos.saturating_add(xing_off).min(data.len());
+        let scan_end = scan_start.saturating_add(256).min(data.len());
+        if scan_end > scan_start {
+            let head = &data[scan_start..scan_end];
+            for marker in [
+                b"LAME".as_slice(),
+                b"Xing".as_slice(),
+                b"Info".as_slice(),
+                b"Lavf".as_slice(),
+            ] {
+                if let Some(rel) = head.windows(marker.len()).position(|w| w == marker) {
+                    let off = scan_start + rel;
+                    let snippet = sanitize_display_string(
+                        &String::from_utf8_lossy(&data[off..off.saturating_add(24).min(data.len())]),
+                        32,
+                    );
+                    *seq += 1;
+                    if !summary_tags.iter().any(|t| t == "ENCODER TAG") {
+                        summary_tags.push("ENCODER TAG".to_string());
+                    }
+                    findings.push(Finding {
+                        id: format!("aud-{:04}", *seq),
+                        category: "ENCODER".to_string(),
+                        title: format!(
+                            "MP3 Encoder Fingerprint ({})",
+                            String::from_utf8_lossy(marker)
+                        ),
+                        detail: format!("Embedded encoder tag: '{snippet}'"),
+                        severity: Severity::Warning,
+                        offset: off,
+                        length: 20,
+                        hex_excerpt: hex_excerpt(data, off, 20),
+                        removable: true,
+                    });
+                    break;
                 }
-                findings.push(Finding {
-                    id: format!("aud-{:04}", *seq),
-                    category: "ENCODER".to_string(),
-                    title: format!(
-                        "MP3 Encoder Fingerprint ({})",
-                        String::from_utf8_lossy(marker)
-                    ),
-                    detail: format!("Embedded encoder tag: '{snippet}'"),
-                    severity: Severity::Warning,
-                    offset: off,
-                    length: 20,
-                    hex_excerpt: hex_excerpt(data, off, 20),
-                    removable: true,
-                });
-                break;
             }
         }
     }
@@ -701,9 +705,9 @@ fn scrub_mp3(data: &[u8]) -> Result<(Vec<u8>, FileFormat, Vec<String>), BleachEr
 
     let mut clean = data[start..end].to_vec();
 
-    // Only neutralize LAME/Xing/Info/Lavf encoder strings when found near the verified Xing/Info header
+    // Neutralize all LAME/Xing/Info/Lavf encoder strings inside the verified Xing/Info header window
     let xing_off = xing_offset_in_frame(&clean);
-    let wipe_limit = clean.len().min(xing_off + 256);
+    let wipe_limit = clean.len().min(xing_off.saturating_add(256));
     if wipe_limit > xing_off {
         for marker in [
             b"LAME".as_slice(),
@@ -711,7 +715,7 @@ fn scrub_mp3(data: &[u8]) -> Result<(Vec<u8>, FileFormat, Vec<String>), BleachEr
             b"Info".as_slice(),
             b"Lavf".as_slice(),
         ] {
-            if let Some(rel) = clean[xing_off..wipe_limit]
+            while let Some(rel) = clean[xing_off..wipe_limit]
                 .windows(marker.len())
                 .position(|w| w == marker)
             {
