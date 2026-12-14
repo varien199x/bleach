@@ -15,7 +15,7 @@ license = "MIT"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 getrandom = { version = "0.4.4", features = ["wasm_js"] }
 hex = "0.4.3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.11.3"

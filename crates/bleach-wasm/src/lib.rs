@@ -1,5 +1,6 @@
 use bleach_core::demo::{
-    generate_demo_audio, generate_demo_image, generate_demo_pdf, generate_demo_text,
+    generate_demo_audio, generate_demo_docx, generate_demo_image, generate_demo_pdf,
+    generate_demo_text,
 };
 use bleach_core::text::inspect_and_scrub_text;
 use bleach_core::{ScrubOptions, inspect_file, sanitize_filename, scrub_file};
@@ -36,8 +37,11 @@ pub fn engine_info_json() -> String {
     serde_json::to_string(&EngineInfo {
         name: "BLEACH",
         version: env!("CARGO_PKG_VERSION"),
-        formats: &["TEXT", "PNG", "JPEG", "WEBP", "PDF", "WAV", "MP3", "FLAC", "MP4"],
-        egress_policy: "connect-src 'none' (0 network egress)",
+        formats: &[
+            "TEXT", "PNG", "JPEG", "WEBP", "TIFF", "PDF", "DOCX", "XLSX", "PPTX", "WAV", "MP3",
+            "FLAC", "MP4",
+        ],
+        egress_policy: "connect-src 'none'; worker-src 'self' (0 network egress)",
     })
     .unwrap_or_else(|_| "{}".to_string())
 }
@@ -96,4 +100,9 @@ pub fn demo_pdf_bytes() -> Vec<u8> {
 #[wasm_bindgen]
 pub fn demo_audio_bytes() -> Vec<u8> {
     generate_demo_audio()
+}
+
+#[wasm_bindgen]
+pub fn demo_docx_bytes() -> Vec<u8> {
+    generate_demo_docx()
 }

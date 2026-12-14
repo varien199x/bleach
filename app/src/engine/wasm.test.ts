@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   generateDemoAudioWasm,
+  generateDemoDocxWasm,
   generateDemoImageWasm,
   generateDemoPdfWasm,
   generateDemoTextWasm,
@@ -12,6 +13,9 @@ import {
   sanitizeFilenameWasm,
   scrubFileWasm,
 } from './wasm';
+
+const EXPECTED_CSP =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
 describe('BLEACH WebAssembly forensic engine', () => {
   it('initializes with zero network fetch and reports zero-egress policy', () => {
@@ -84,19 +88,35 @@ describe('BLEACH WebAssembly forensic engine', () => {
     expect(result.surviving_findings).toBe(0);
   });
 
-  it('sanitizes BiDi and path traversal filenames safely', () => {
+  it('detects DOCX author/company/tracked deletions and scrubs with verified receipt', () => {
+    const docx = generateDemoDocxWasm();
+    const rep = inspectFileWasm(docx);
+    expect(rep.format).toBe('docx');
+    expect(rep.decoded_payloads.some((p) => p.decoded_text.includes('AGENT-44'))).toBe(true);
+
+    const { result } = scrubFileWasm(docx, {
+      prnu_perturbation: false,
+      prefer_jpeg: false,
+      pdf_nuclear_flatten: false,
+    });
+    expect(result.verified_clean).toBe(true);
+    expect(result.total_post_scrub_findings).toBe(0);
+    expect(result.receipt.schema).toBe('bleach.receipt.v1');
+  });
+
+  it('sanitizes BiDi, path traversal, and OS-reserved filenames safely', () => {
     const clean = sanitizeFilenameWasm('../../\u202Egpj.exe\u200Bfile.jpg', 'jpg');
     expect(clean).not.toContain('..');
     expect(clean).not.toContain('\u202E');
     expect(clean.endsWith('-bleach.jpg')).toBe(true);
+    expect(sanitizeFilenameWasm('CON.jpg', 'jpg')).toBe('file-bleach.jpg');
   });
 
-  it('enforces strict CSP, zero inline styles, zero dangerous HTML sinks, and zero storage/network calls', () => {
+  it('enforces exact CSP string equality, DNS prefetch off, zero inline styles, zero dangerous HTML sinks, and zero storage/network calls', () => {
     const html = readFileSync(resolve('index.html'), 'utf8');
-    expect(html).toContain("connect-src 'none'");
-    expect(html).toContain("worker-src 'self'");
-    expect(html).toContain("style-src 'self'");
-    expect(html).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    expect(html).toContain('http-equiv="x-dns-prefetch-control" content="off"');
+    const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);
+    expect(cspMatch?.[1]).toBe(EXPECTED_CSP);
 
     const files = [
       resolve('src/App.tsx'),

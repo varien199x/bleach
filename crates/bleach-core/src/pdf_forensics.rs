@@ -1,10 +1,10 @@
 use crate::{
-    BleachError, DecodedPayload, FileFormat, FileReport, Finding, MAX_DECOMPRESSED_BYTES,
-    ScrubOptions, Severity, finalize_report, hex_excerpt, sanitize_display_string,
+    BleachError, DecompressBudget, DecodedPayload, FileFormat, FileReport, Finding,
+    MAX_DECOMPRESSED_BYTES, ScrubOptions, Severity, finalize_report, hex_excerpt,
+    sanitize_display_string,
 };
 use flate2::read::ZlibDecoder;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 
 #[derive(Debug, Clone)]
 struct PdfObject {
@@ -318,7 +318,55 @@ fn parse_indirect_objects(data: &[u8]) -> Vec<PdfObject> {
     objects
 }
 
-fn extract_stream_bytes(body: &[u8]) -> Option<Vec<u8>> {
+/// Structurally locate real top-level `%%EOF` markers by skipping over binary
+/// `stream ... endstream` payloads (using `/Length` when valid) so `%%EOF` bytes inside
+/// compressed streams cannot inflate incremental revision counts.
+fn find_structural_eof_markers(data: &[u8]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() && hits.len() < 128 {
+        let next_eof = find_bytes(&data[pos..], b"%%EOF");
+        let next_stream = find_bytes(&data[pos..], b"stream");
+
+        match (next_eof, next_stream) {
+            (None, _) => break,
+            (Some(e_rel), Some(s_rel)) if s_rel < e_rel => {
+                let s_abs = pos + s_rel;
+                let prev_ok = s_abs == 0 || is_pdf_delim(data[s_abs - 1]);
+                let after = s_abs + 6;
+                let nl_start = if data.get(after) == Some(&b'\r') && data.get(after + 1) == Some(&b'\n') {
+                    Some(after + 2)
+                } else if data.get(after) == Some(&b'\n') {
+                    Some(after + 1)
+                } else {
+                    None
+                };
+                if prev_ok && let Some(stream_start) = nl_start {
+                    let dict_lookback = s_abs.saturating_sub(512);
+                    let dict_slice = &data[dict_lookback..s_abs];
+                    let search_from = find_pdf_key(dict_slice, b"/Length")
+                        .and_then(|lpos| parse_direct_u64_after(dict_slice, lpos + 7))
+                        .and_then(|len| stream_start.checked_add(len))
+                        .filter(|&end| end <= data.len())
+                        .unwrap_or(stream_start);
+                    if let Some(es_rel) = find_bytes(&data[search_from..], b"endstream") {
+                        pos = search_from + es_rel + 9;
+                        continue;
+                    }
+                }
+                pos = after.min(data.len());
+            }
+            (Some(e_rel), _) => {
+                let e_abs = pos + e_rel;
+                hits.push(e_abs);
+                pos = e_abs + 5;
+            }
+        }
+    }
+    hits
+}
+
+fn extract_stream_bytes(body: &[u8], budget: &mut DecompressBudget) -> Option<Vec<u8>> {
     let stream_pos = find_bytes(body, b"stream")?;
     let mut start = stream_pos + 6;
     if body.get(start) == Some(&b'\r') {
@@ -337,18 +385,15 @@ fn extract_stream_bytes(body: &[u8]) -> Option<Vec<u8>> {
     let end_rel = find_bytes(&body[search_from..], b"endstream")?;
     let raw_stream = &body[start..search_from + end_rel];
     if find_pdf_key(dict, b"/FlateDecode").is_some() {
-        let mut dec = ZlibDecoder::new(raw_stream).take(MAX_DECOMPRESSED_BYTES as u64);
-        let mut out = Vec::new();
-        if dec.read_to_end(&mut out).is_ok() && !out.is_empty() {
+        let out = budget.read_bounded(ZlibDecoder::new(raw_stream), MAX_DECOMPRESSED_BYTES);
+        if !out.is_empty() {
             return Some(out);
         }
     }
     Some(raw_stream.to_vec())
 }
 
-/// Unpack compressed objects inside PDF 1.5+ `/Type /ObjStm` streams so hidden metadata,
-/// `/JavaScript`, `/URI`, `/OpenAction`, and `/Annots` inside object streams are exposed.
-fn unpack_objstm_objects(obj: &PdfObject) -> Vec<PdfObject> {
+fn unpack_objstm_objects(obj: &PdfObject, budget: &mut DecompressBudget) -> Vec<PdfObject> {
     let dict_limit = find_bytes(&obj.body, b"stream").unwrap_or(obj.body.len());
     let dict = &obj.body[..dict_limit];
     if find_pdf_key(dict, b"/ObjStm").is_none() {
@@ -360,7 +405,7 @@ fn unpack_objstm_objects(obj: &PdfObject) -> Vec<PdfObject> {
     let Some(first) = find_pdf_key(dict, b"/First").and_then(|p| parse_direct_u64_after(dict, p + 6)) else {
         return Vec::new();
     };
-    let Some(stream) = extract_stream_bytes(&obj.body) else {
+    let Some(stream) = extract_stream_bytes(&obj.body, budget) else {
         return Vec::new();
     };
     if first > stream.len() || n_objs == 0 || n_objs > 2048 {
@@ -456,8 +501,9 @@ pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
         });
     }
 
-    // 1. Incremental Revision Detection (%%EOF markers)
-    let eof_offsets = find_all_bytes(data, b"%%EOF", 128);
+    // 1. Structural Incremental Revision Detection (lexer-aware %%EOF skipping stream payloads)
+    let eof_offsets = find_structural_eof_markers(data);
+    let mut budget = DecompressBudget::default();
     if eof_offsets.len() > 1 {
         seq += 1;
         summary_tags.push(format!("{} REVISIONS", eof_offsets.len()));
@@ -535,7 +581,7 @@ pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
     let top_objects = parse_indirect_objects(data);
     let mut objects = Vec::with_capacity(top_objects.len());
     for obj in top_objects {
-        let unpacked = unpack_objstm_objects(&obj);
+        let unpacked = unpack_objstm_objects(&obj, &mut budget);
         if !unpacked.is_empty() {
             seq += 1;
             if !summary_tags.iter().any(|t| t == "OBJSTM") {
@@ -619,7 +665,7 @@ pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
                 && find_pdf_key(&obj.body, b"/Metadata").is_some()
                 && find_bytes(&obj.body, b"stream").is_some())
         {
-            let content = extract_stream_bytes(&obj.body).unwrap_or_else(|| obj.body.clone());
+            let content = extract_stream_bytes(&obj.body, &mut budget).unwrap_or_else(|| obj.body.clone());
             let xml = String::from_utf8_lossy(&content);
             if xml.contains("xmp") || xml.contains("rdf:RDF") || xml.contains("adobe.com") {
                 seq += 1;
@@ -989,13 +1035,13 @@ fn is_dangerous_object(body: &[u8]) -> bool {
     is_objstm || has_xmp || has_embedded_eof || is_annot || is_action || is_pure_info
 }
 
-fn extract_visible_text_lines(objects: &[PdfObject]) -> Vec<String> {
+fn extract_visible_text_lines(objects: &[PdfObject], budget: &mut DecompressBudget) -> Vec<String> {
     let mut lines = Vec::new();
     for obj in objects {
         if is_dangerous_object(&obj.body) {
             continue;
         }
-        let Some(stream) = extract_stream_bytes(&obj.body) else {
+        let Some(stream) = extract_stream_bytes(&obj.body, budget) else {
             continue;
         };
         if find_bytes(&stream, b"BT").is_none()
@@ -1131,11 +1177,10 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
     }
 
     let top_objects = parse_indirect_objects(data);
-    // Unpack /ObjStm objects into the latest object map so PDF 1.5+ pages/catalogs are preserved
-    // cleanly as plain uncompressed single-revision indirect objects while stripping /ObjStm wrappers!
+    let mut budget = DecompressBudget::default();
     let mut latest: BTreeMap<u32, PdfObject> = BTreeMap::new();
     for obj in top_objects {
-        let unpacked = unpack_objstm_objects(&obj);
+        let unpacked = unpack_objstm_objects(&obj, &mut budget);
         if !unpacked.is_empty() {
             for inner in unpacked {
                 latest.insert(inner.num, inner);
@@ -1153,7 +1198,7 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
     }
 
     if options.pdf_nuclear_flatten {
-        let lines = extract_visible_text_lines(&all_latest);
+        let lines = extract_visible_text_lines(&all_latest, &mut budget);
         let flat = build_nuclear_flattened_pdf(&lines);
         return Ok((
             flat,
@@ -1188,7 +1233,7 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
     }
 
     let Some(root_obj_num) = root_num else {
-        let lines = extract_visible_text_lines(&all_latest);
+        let lines = extract_visible_text_lines(&all_latest, &mut budget);
         let flat = build_nuclear_flattened_pdf(&lines);
         return Ok((
             flat,
@@ -1245,7 +1290,7 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
     // after structural rewrite, automatically escalate to clean Nuclear Flatten so 0 findings survive.
     if let Ok(check) = inspect_pdf(&rebuilt)
         && check.findings.iter().any(|f| f.removable) {
-            let lines = extract_visible_text_lines(&all_latest);
+            let lines = extract_visible_text_lines(&all_latest, &mut budget);
             let flat = build_nuclear_flattened_pdf(&lines);
             return Ok((
                 flat,

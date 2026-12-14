@@ -323,3 +323,9 @@ pub fn generate_demo_audio() -> Vec<u8> {
     out.extend_from_slice(b"WAV-TRAILING-MARKER:REC-99");
     out
 }
+
+/// Generate a booby-trapped DOCX containing author/company/manager props, tracked deleted text (<w:del>),
+/// tracked insertions (<w:ins>), w:rsid* session tags, reviewer comments, and trailing bytes.
+pub fn generate_demo_docx() -> Vec<u8> {
+    crate::ooxml_forensics::build_demo_docx()
+}

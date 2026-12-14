@@ -1,6 +1,7 @@
 import {
   ensureWasmReady,
   generateDemoAudioWasm,
+  generateDemoDocxWasm,
   generateDemoImageWasm,
   generateDemoPdfWasm,
   generateDemoTextWasm,
@@ -17,7 +18,7 @@ type WorkerRequest =
   | { id: number; op: 'scrub_file'; bytes: Uint8Array; options: ScrubOptions }
   | { id: number; op: 'inspect_text'; text: string }
   | { id: number; op: 'sanitize_filename'; raw: string; ext: string }
-  | { id: number; op: 'demo'; kind: 'photo' | 'text' | 'pdf' | 'audio' };
+  | { id: number; op: 'demo'; kind: 'photo' | 'text' | 'pdf' | 'docx' | 'audio' };
 
 self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
   const req = ev.data;
@@ -62,7 +63,9 @@ self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
             ? generateDemoImageWasm()
             : req.kind === 'pdf'
               ? generateDemoPdfWasm()
-              : generateDemoAudioWasm();
+              : req.kind === 'docx'
+                ? generateDemoDocxWasm()
+                : generateDemoAudioWasm();
         self.postMessage({ id: req.id, ok: true, data: bytes }, { transfer: [bytes.buffer] });
         return;
       }

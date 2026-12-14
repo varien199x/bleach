@@ -1,10 +1,13 @@
 use bleach_core::demo::{
-    generate_demo_audio, generate_demo_image, generate_demo_pdf, generate_demo_text,
+    generate_demo_audio, generate_demo_docx, generate_demo_image, generate_demo_pdf,
+    generate_demo_text,
 };
 use bleach_core::text::{
     encode_unicode_tag_watermark, encode_zero_width_binary, inspect_and_scrub_text,
 };
-use bleach_core::{FileFormat, ScrubOptions, inspect_file, sanitize_filename, scrub_file};
+use bleach_core::{
+    BleachError, FileFormat, ScrubOptions, inspect_file, sanitize_filename, scrub_file,
+};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use image::codecs::png::PngEncoder;
@@ -443,6 +446,7 @@ fn deterministic_mutation_fuzz_1500_cases_never_panic_and_enforce_zero_survivors
         png_seed,
         generate_demo_image(),
         generate_demo_pdf(),
+        generate_demo_docx(),
         generate_demo_audio(),
         mp3_seed,
         flac_seed,
@@ -534,4 +538,130 @@ fn deterministic_mutation_fuzz_1500_cases_never_panic_and_enforce_zero_survivors
     );
     let r = inspect_and_scrub_text(&combo).unwrap();
     assert_eq!(r.sterile_text, "HelloWorld");
+}
+
+#[test]
+fn pdf_structural_eof_ignores_eof_inside_binary_stream() {
+    let stream_body = b"BT /F1 12 Tf (Literal %%EOF inside stream must not count as revision) Tj ET";
+    let pdf = format!(
+        "%PDF-1.4\n\
+         1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+         3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n\
+         4 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n\
+         trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n",
+        stream_body.len(),
+        std::str::from_utf8(stream_body).unwrap()
+    );
+    let rep = inspect_file(pdf.as_bytes()).expect("inspect pdf");
+    assert!(
+        !rep.findings
+            .iter()
+            .any(|f| f.title.contains("Incremental Revision")),
+        "%%EOF inside a stream must not trigger incremental revision finding: {:?}",
+        rep.findings
+    );
+}
+
+#[test]
+fn exif_circular_ifd_cycle_and_u128_overflow_never_hang() {
+    // Malicious TIFF where IFD0 ExifIFD points back to IFD0 (offset 8) AND next_ifd points back to 8
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II\x2A\x00");
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 @ 8
+    tiff.extend_from_slice(&2u16.to_le_bytes()); // 2 entries
+    // Entry 1: ExifIFD (0x8769) -> points back to offset 8!
+    tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    // Entry 2: Huge count u32::MAX with type RATIONAL (size 8) -> tests u128 overflow check
+    tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+    tiff.extend_from_slice(&5u16.to_le_bytes());
+    tiff.extend_from_slice(&u32::MAX.to_le_bytes());
+    tiff.extend_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+    // Next IFD -> points back to 8
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+
+    let start = std::time::Instant::now();
+    let rep = inspect_file(&tiff).expect("inspect circular tiff");
+    assert_eq!(rep.format, FileFormat::Tiff);
+    assert!(
+        start.elapsed().as_millis() < 500,
+        "circular IFD must terminate immediately"
+    );
+}
+
+#[test]
+fn text_homoglyph_segmentation_is_linear_on_adversarial_single_word() {
+    // 256 KiB single unbroken word of Cyrillic 'а' + 1 ASCII 'a' (would explode under O(N^2))
+    let mut big = "\u{0430}".repeat(128_000);
+    big.push('a');
+    let start = std::time::Instant::now();
+    let rep = inspect_and_scrub_text(&big).expect("inspect large single-word homoglyph");
+    assert!(
+        start.elapsed().as_millis() < 2000,
+        "homoglyph segmentation must stay linear O(N), took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(rep.stats.homoglyphs_normalized, 128_000);
+    assert!(rep.sterile_text.bytes().all(|b| b == b'a'));
+}
+
+#[test]
+fn ooxml_docx_exposes_tracked_deletions_props_comments_and_scrubs_clean() {
+    let raw = generate_demo_docx();
+    let rep = inspect_file(&raw).expect("inspect demo docx");
+    assert_eq!(rep.format, FileFormat::Docx);
+    assert!(rep.findings.iter().any(|f| f.detail.contains("Jordan Rivera")));
+    assert!(rep.findings.iter().any(|f| f.detail.contains("Acme Defense Corp")));
+    assert!(
+        rep.decoded_payloads
+            .iter()
+            .any(|p| p.decoded_text.contains("AGENT-44")),
+        "tracked <w:del> deletion must be decoded"
+    );
+    assert!(rep.findings.iter().any(|f| f.title.contains("Comments")));
+
+    let (sterile, res) = scrub_file(&raw, ScrubOptions::default()).expect("scrub demo docx");
+    assert!(res.verified_clean, "scrubbed docx must verify clean");
+    assert_eq!(res.surviving_findings, 0);
+    assert_eq!(res.total_post_scrub_findings, 0);
+    assert_eq!(res.receipt.schema, "bleach.receipt.v1");
+    assert!(res.receipt.verified_clean);
+    assert!(!sterile.windows(8).any(|w| w == b"AGENT-44"));
+    assert!(!sterile.windows(13).any(|w| w == b"Jordan Rivera"));
+}
+
+#[test]
+fn tiff_image_scrub_and_unsupported_format_loud_refusal_and_os_reserved_filenames() {
+    // 1. Valid TIFF encoded by `image` crate -> re-synthesizes cleanly to sterile PNG
+    let mut tiff_buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(8, 8)
+        .write_to(&mut tiff_buf, image::ImageFormat::Tiff)
+        .expect("encode tiff");
+    let (_, tiff_res) = scrub_file(&tiff_buf.into_inner(), ScrubOptions::default()).expect("scrub tiff");
+    assert_eq!(tiff_res.output_format, FileFormat::Png);
+    assert!(tiff_res.verified_clean);
+
+    // 2. Unsupported formats (HEIC, GIF, OGG, WebM) fail loudly with explicit refusal message
+    for (sample, needle) in [
+        (b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00".as_slice(), "HEIC"),
+        (b"GIF89a\x01\x00\x01\x00".as_slice(), "GIF"),
+        (b"OggS\x00\x02\x00\x00".as_slice(), "OGG"),
+        (b"\x1A\x45\xDF\xA3\x93\x42\x82\x88".as_slice(), "WebM"),
+    ] {
+        match inspect_file(sample) {
+            Err(BleachError::UnsupportedFormatDetail(msg)) => {
+                assert!(msg.contains(needle), "expected {needle} in '{msg}'");
+            }
+            other => panic!("expected UnsupportedFormatDetail for {needle}, got {other:?}"),
+        }
+    }
+
+    // 3. OS-reserved Windows device names neutralized
+    assert_eq!(sanitize_filename("CON.jpg", "jpg"), "file-bleach.jpg");
+    assert_eq!(sanitize_filename("nul.pdf", "pdf"), "file-bleach.pdf");
+    assert_eq!(sanitize_filename("COM1.png", "png"), "file-bleach.png");
+    assert_eq!(sanitize_filename("LPT9.docx", "docx"), "file-bleach.docx");
 }

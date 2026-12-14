@@ -261,8 +261,11 @@ async function run() {
     if (!scrubbedPhotoText.includes('Clean copy verified') || !scrubbedPhotoText.includes('0 surviving')) {
       throw new Error('Clean photo verification status missing 0 surviving confirmation');
     }
-    if (!scrubbedPhotoText.includes('LSB Bit-Plane Analysis') || !scrubbedPhotoText.includes('Shannon Byte Entropy')) {
-      throw new Error('Dev View missing entropy or LSB bit-plane section');
+    if (!scrubbedPhotoText.includes('LSB Bit-Plane Analysis') || !scrubbedPhotoText.includes('Post-Scrub Byte Entropy Delta')) {
+      throw new Error('Dev View missing LSB bit-plane or Post-Scrub Byte Entropy Delta section');
+    }
+    if (!scrubbedPhotoText.includes('Receipt (.json)')) {
+      throw new Error('Scrub Receipt (.json) button missing after clean export');
     }
 
     const desktopOverflowPhoto = await cdp.eval(`document.documentElement.scrollWidth > window.innerWidth`);
@@ -295,8 +298,8 @@ async function run() {
     const textShot = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
     writeFileSync(join(SCREENSHOT_DIR, 'bleach-text-xray.png'), Buffer.from(textShot.data, 'base64'));
 
-    // 3. Test PDF + Audio roundtrips in live browser
-    for (const label of ['PDF', 'Audio']) {
+    // 3. Test PDF + DOCX + Audio roundtrips in live browser
+    for (const label of ['PDF', 'DOCX', 'Audio']) {
       await cdp.eval(`(() => {
         const newBtn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('New'));
         newBtn.click();
@@ -366,6 +369,21 @@ async function run() {
     })`);
     if (!polyCheck.text.toLowerCase().includes('unsupported') || polyCheck.imgs !== 0 || polyCheck.xss !== null) {
       throw new Error(`Polyglot check failed: ${JSON.stringify(polyCheck)}`);
+    }
+
+    // 5b. Adversarial test A2: Unsupported HEIC file MUST refuse loudly naming HEIC
+    await cdp.eval(`(() => {
+      const input = document.querySelector('input[type="file"]');
+      const dt = new DataTransfer();
+      const heicBytes = new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0, 0, 0, 0]);
+      dt.items.add(new File([heicBytes], 'iphone-photo.heic', { type: 'image/heic' }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await sleep(300);
+    const heicText = await cdp.eval(`document.body.innerText`);
+    if (!heicText.includes('HEIC') || !heicText.includes('nothing was sanitized')) {
+      throw new Error(`HEIC loud refusal failed: ${heicText.slice(0, 300)}`);
     }
 
     // 6. Adversarial test B: XSS payload + BiDi/ZWC pasted as text MUST render safely without executing

@@ -1,18 +1,57 @@
 pub mod audio_forensics;
 pub mod demo;
 pub mod image_forensics;
+pub mod ooxml_forensics;
 pub mod pdf_forensics;
 pub mod text;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use thiserror::Error;
 
 pub const MAX_FILE_BYTES: usize = 100 * 1024 * 1024; // 100 MiB hard cap
 pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap
 pub const MAX_IMAGE_PIXELS: u64 = 48_000_000; // 48 MP decompression-bomb cap
-pub const MAX_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024; // 8 MiB inflated metadata cap
+pub const MAX_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024; // 8 MiB global cumulative inflate budget
 pub const MAX_FINDINGS: usize = 2_000;
+
+/// Global cumulative decompression budget shared across all streams/chunks in a single file
+/// so N stacked compressed chunks cannot multiply past `MAX_DECOMPRESSED_BYTES`.
+pub struct DecompressBudget {
+    remaining: usize,
+}
+
+impl Default for DecompressBudget {
+    fn default() -> Self {
+        Self {
+            remaining: MAX_DECOMPRESSED_BYTES,
+        }
+    }
+}
+
+impl DecompressBudget {
+    pub fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Incrementally read from a compressed decoder up to `min(stream_cap, self.remaining)`.
+    pub fn read_bounded<R: Read>(&mut self, reader: R, stream_cap: usize) -> Vec<u8> {
+        let cap = stream_cap.min(self.remaining);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut limited = reader.take(cap as u64);
+        let _ = limited.read_to_end(&mut out);
+        self.remaining = self.remaining.saturating_sub(out.len());
+        out
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum BleachError {
@@ -22,6 +61,8 @@ pub enum BleachError {
     InputTooLarge { actual: usize, limit: usize },
     #[error("unsupported or unrecognized file format")]
     UnsupportedFormat,
+    #[error("unsupported format ({0}) — nothing was sanitized or exported")]
+    UnsupportedFormatDetail(String),
     #[error("malformed container structure: {0}")]
     MalformedContainer(String),
     #[error("image dimensions {width}x{height} exceed safety budget")]
@@ -48,7 +89,11 @@ pub enum FileFormat {
     Png,
     Jpeg,
     Webp,
+    Tiff,
     Pdf,
+    Docx,
+    Xlsx,
+    Pptx,
     Wav,
     Mp3,
     Flac,
@@ -62,7 +107,15 @@ impl FileFormat {
             FileFormat::Png => "image/png",
             FileFormat::Jpeg => "image/jpeg",
             FileFormat::Webp => "image/webp",
+            FileFormat::Tiff => "image/tiff",
             FileFormat::Pdf => "application/pdf",
+            FileFormat::Docx => {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            }
+            FileFormat::Xlsx => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            FileFormat::Pptx => {
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            }
             FileFormat::Wav => "audio/wav",
             FileFormat::Mp3 => "audio/mpeg",
             FileFormat::Flac => "audio/flac",
@@ -76,7 +129,11 @@ impl FileFormat {
             FileFormat::Png => "png",
             FileFormat::Jpeg => "jpg",
             FileFormat::Webp => "webp",
+            FileFormat::Tiff => "tif",
             FileFormat::Pdf => "pdf",
+            FileFormat::Docx => "docx",
+            FileFormat::Xlsx => "xlsx",
+            FileFormat::Pptx => "pptx",
             FileFormat::Wav => "wav",
             FileFormat::Mp3 => "mp3",
             FileFormat::Flac => "flac",
@@ -87,8 +144,9 @@ impl FileFormat {
 
     pub fn category(self) -> &'static str {
         match self {
-            FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp => "image",
+            FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp | FileFormat::Tiff => "image",
             FileFormat::Pdf => "pdf",
+            FileFormat::Docx | FileFormat::Xlsx | FileFormat::Pptx => "office",
             FileFormat::Wav | FileFormat::Mp3 | FileFormat::Flac | FileFormat::Mp4 => "audio",
             FileFormat::Unknown => "unknown",
         }
@@ -161,10 +219,30 @@ pub struct FileReport {
 pub struct ScrubOptions {
     /// For images: apply subtle calibrated CSPRNG perturbation to disrupt PRNU sensor & perceptual-hash tracking.
     pub prnu_perturbation: bool,
-    /// For images: output JPEG instead of PNG (defaults to original format or PNG for lossless/WebP).
+    /// For images: output JPEG instead of PNG (defaults to original format or PNG for lossless/WebP/TIFF).
     pub prefer_jpeg: bool,
     /// For PDFs: nuclear flatten (synthesizes minimal single-revision PDF stripping all fonts/scripts/history).
     pub pdf_nuclear_flatten: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrubReceipt {
+    pub schema: String,
+    pub tool: String,
+    pub tool_version: String,
+    pub input_format: FileFormat,
+    pub output_format: FileFormat,
+    pub input_bytes: usize,
+    pub output_bytes: usize,
+    pub input_sha256: String,
+    pub output_sha256: String,
+    pub detected_findings: usize,
+    pub removed_findings: usize,
+    pub surviving_findings: usize,
+    pub total_post_scrub_findings: usize,
+    pub verified_clean: bool,
+    pub options: ScrubOptions,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,9 +255,14 @@ pub struct ScrubResult {
     pub bytes_removed: i64,
     pub original_sha256: String,
     pub sterile_sha256: String,
+    pub detected_findings: usize,
     pub removed_findings: usize,
     pub surviving_findings: usize,
+    pub total_post_scrub_findings: usize,
+    pub verified_clean: bool,
+    pub before_entropy: EntropyProfile,
     pub verification_report: FileReport,
+    pub receipt: ScrubReceipt,
     pub notes: Vec<String>,
 }
 
@@ -205,6 +288,11 @@ pub fn detect_format(data: &[u8]) -> FileFormat {
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         return FileFormat::Webp;
     }
+    if data.len() >= 4
+        && (&data[0..4] == b"II\x2A\x00" || &data[0..4] == b"MM\x00\x2A")
+    {
+        return FileFormat::Tiff;
+    }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE" {
         return FileFormat::Wav;
     }
@@ -214,15 +302,27 @@ pub fn detect_format(data: &[u8]) -> FileFormat {
     if data.len() >= 5 && &data[0..5] == b"%PDF-" {
         return FileFormat::Pdf;
     }
-    // PDF allows up to 1024 leading junk bytes per spec
     if data.len() >= 5 {
         let search_end = data.len().min(1024);
         if data[..search_end].windows(5).any(|w| w == b"%PDF-") {
             return FileFormat::Pdf;
         }
     }
+    if data.len() >= 4
+        && &data[0..4] == b"PK\x03\x04"
+        && let Some(ooxml_fmt) = ooxml_forensics::detect_ooxml_format(data)
+    {
+        return ooxml_fmt;
+    }
     if data.len() >= 12 && &data[4..8] == b"ftyp" {
-        return FileFormat::Mp4;
+        // Distinguish HEIC/HEIF/AVIF (unsupported image containers) from MP4/M4A audio
+        let brand = &data[8..12];
+        if !matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" | b"avif" | b"avis"
+        ) {
+            return FileFormat::Mp4;
+        }
     }
     if data.len() >= 3 && &data[0..3] == b"ID3" {
         return FileFormat::Mp3;
@@ -231,6 +331,35 @@ pub fn detect_format(data: &[u8]) -> FileFormat {
         return FileFormat::Mp3;
     }
     FileFormat::Unknown
+}
+
+/// Explicitly identify common unsupported formats so BLEACH refuses loudly instead of silently passing.
+pub fn identify_unsupported_hint(data: &[u8]) -> Option<&'static str> {
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        let brand = &data[8..12];
+        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1") {
+            return Some("HEIC/HEIF image — convert to PNG/JPEG or screenshot before sharing");
+        }
+        if matches!(brand, b"avif" | b"avis") {
+            return Some("AVIF image — convert to PNG/JPEG before scrubbing");
+        }
+    }
+    if data.len() >= 6 && (&data[0..6] == b"GIF87a" || &data[0..6] == b"GIF89a") {
+        return Some("GIF image — unsupported container");
+    }
+    if data.len() >= 4 && &data[0..4] == b"OggS" {
+        return Some("OGG/Opus container — unsupported container");
+    }
+    if data.len() >= 4 && &data[0..4] == b"\x1A\x45\xDF\xA3" {
+        return Some("WebM/Matroska video/audio — unsupported container");
+    }
+    if data.len() >= 4 && &data[0..4] == b"PK\x03\x04" {
+        return Some("generic ZIP archive (non-OOXML) — unpack and scrub inner files individually");
+    }
+    if data.len() >= 8 && &data[0..8] == b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" {
+        return Some("legacy binary Office (.doc/.xls/.ppt) — resave as .docx/.xlsx/.pptx or PDF first");
+    }
+    None
 }
 
 pub fn hex_excerpt(data: &[u8], offset: usize, max_bytes: usize) -> String {
@@ -291,7 +420,9 @@ pub fn compute_entropy_profile(data: &[u8]) -> EntropyProfile {
 
     for i in 0..num_bins {
         let start = i * data.len() / num_bins;
-        let end = ((i + 1) * data.len() / num_bins).max(start + 1).min(data.len());
+        let end = ((i + 1) * data.len() / num_bins)
+            .max(start + 1)
+            .min(data.len());
         let h = shannon_entropy(&data[start..end]);
         if h > max_h {
             max_h = h;
@@ -303,9 +434,15 @@ pub fn compute_entropy_profile(data: &[u8]) -> EntropyProfile {
     }
 
     let anomaly_note = if overall > 7.95 && data.len() > 2048 {
-        Some("Near-maximal Shannon entropy (>7.95 b/B): compressed stream or potential encrypted/embedded payload.".to_string())
+        Some(
+            "Near-maximal Shannon entropy (>7.95 b/B): compressed stream or potential encrypted/embedded payload."
+                .to_string(),
+        )
     } else if (max_h - min_h) > 3.5 && num_bins >= 8 {
-        Some("Sharp regional entropy contrast between structured metadata headers and compressed/media payload.".to_string())
+        Some(
+            "Sharp regional entropy contrast between structured metadata headers and compressed/media payload."
+                .to_string(),
+        )
     } else {
         None
     };
@@ -319,15 +456,41 @@ pub fn compute_entropy_profile(data: &[u8]) -> EntropyProfile {
     }
 }
 
-/// Sanitize untrusted filenames for sterile download/CLI export.
-/// Strips path separators, control chars, BiDi overrides/isolates, and zero-width spoofing chars.
-pub fn sanitize_filename(raw: &str, target_ext: &str) -> String {
-    let base_name = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("sterile");
+fn is_os_reserved_stem(stem: &str) -> bool {
+    let up = stem.to_ascii_uppercase();
+    matches!(
+        up.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
 
-    // Strip existing extension if present
+/// Sanitize untrusted filenames for sterile download/CLI export.
+/// Strips path separators, control chars, BiDi overrides/isolates, zero-width spoofing chars,
+/// and neutralizes OS-reserved Windows device names (CON/NUL/PRN/AUX/COM1-9/LPT1-9).
+pub fn sanitize_filename(raw: &str, target_ext: &str) -> String {
+    let base_name = raw.rsplit(['/', '\\']).next().unwrap_or("sterile");
+
     let stem = match base_name.rfind('.') {
         Some(idx) if idx > 0 => &base_name[..idx],
         _ => base_name,
@@ -340,17 +503,20 @@ pub fn sanitize_filename(raw: &str, target_ext: &str) -> String {
         }
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             clean.push(ch);
-        } else if (ch == ' ' || ch == '.')
-            && !clean.ends_with('_') && !clean.is_empty() {
-                clean.push('_');
-            }
+        } else if (ch == ' ' || ch == '.') && !clean.ends_with('_') && !clean.is_empty() {
+            clean.push('_');
+        }
         if clean.len() >= 48 {
             break;
         }
     }
 
     let clean = clean.trim_matches(['_', '-']);
-    let final_stem = if clean.is_empty() { "file" } else { clean };
+    let final_stem = if clean.is_empty() || is_os_reserved_stem(clean) {
+        "file"
+    } else {
+        clean
+    };
     let clean_ext: String = target_ext
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -409,19 +575,30 @@ pub fn inspect_file(data: &[u8]) -> Result<FileReport, BleachError> {
 
     let format = detect_format(data);
     let report = match format {
-        FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp => {
+        FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp | FileFormat::Tiff => {
             image_forensics::inspect_image(data, format)?
         }
         FileFormat::Pdf => pdf_forensics::inspect_pdf(data)?,
+        FileFormat::Docx | FileFormat::Xlsx | FileFormat::Pptx => {
+            ooxml_forensics::inspect_ooxml(data, format)?
+        }
         FileFormat::Wav | FileFormat::Mp3 | FileFormat::Flac | FileFormat::Mp4 => {
             audio_forensics::inspect_audio(data, format)?
         }
-        FileFormat::Unknown => return Err(BleachError::UnsupportedFormat),
+        FileFormat::Unknown => {
+            if let Some(hint) = identify_unsupported_hint(data) {
+                return Err(BleachError::UnsupportedFormatDetail(hint.to_string()));
+            }
+            return Err(BleachError::UnsupportedFormat);
+        }
     };
     Ok(report)
 }
 
-pub fn scrub_file(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, ScrubResult), BleachError> {
+pub fn scrub_file(
+    data: &[u8],
+    options: ScrubOptions,
+) -> Result<(Vec<u8>, ScrubResult), BleachError> {
     if data.is_empty() {
         return Err(BleachError::EmptyInput);
     }
@@ -434,10 +611,13 @@ pub fn scrub_file(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, ScrubR
 
     let before = inspect_file(data)?;
     let (sterile_bytes, out_format, notes) = match before.format {
-        FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp => {
+        FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp | FileFormat::Tiff => {
             image_forensics::scrub_image(data, before.format, options)?
         }
         FileFormat::Pdf => pdf_forensics::scrub_pdf(data, options)?,
+        FileFormat::Docx | FileFormat::Xlsx | FileFormat::Pptx => {
+            ooxml_forensics::scrub_ooxml(data, before.format)?
+        }
         FileFormat::Wav | FileFormat::Mp3 | FileFormat::Flac | FileFormat::Mp4 => {
             audio_forensics::scrub_audio(data, before.format)?
         }
@@ -445,8 +625,31 @@ pub fn scrub_file(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, ScrubR
     };
 
     let after = inspect_file(&sterile_bytes)?;
+    let detected_findings = before.findings.len();
     let before_removable = before.findings.iter().filter(|f| f.removable).count();
     let after_removable = after.findings.iter().filter(|f| f.removable).count();
+    let total_post_scrub_findings = after.findings.len();
+    let removed_findings = before_removable.saturating_sub(after_removable);
+    let verified_clean = after_removable == 0 && total_post_scrub_findings == 0;
+
+    let receipt = ScrubReceipt {
+        schema: "bleach.receipt.v1".to_string(),
+        tool: "BLEACH".to_string(),
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        input_format: before.format,
+        output_format: out_format,
+        input_bytes: data.len(),
+        output_bytes: sterile_bytes.len(),
+        input_sha256: before.sha256_hex.clone(),
+        output_sha256: after.sha256_hex.clone(),
+        detected_findings,
+        removed_findings,
+        surviving_findings: after_removable,
+        total_post_scrub_findings,
+        verified_clean,
+        options,
+        notes: notes.clone(),
+    };
 
     let result = ScrubResult {
         output_format: out_format,
@@ -457,9 +660,14 @@ pub fn scrub_file(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, ScrubR
         bytes_removed: data.len() as i64 - sterile_bytes.len() as i64,
         original_sha256: before.sha256_hex,
         sterile_sha256: after.sha256_hex.clone(),
-        removed_findings: before_removable.saturating_sub(after_removable),
+        detected_findings,
+        removed_findings,
         surviving_findings: after_removable,
+        total_post_scrub_findings,
+        verified_clean,
+        before_entropy: before.entropy,
         verification_report: after,
+        receipt,
         notes,
     };
 

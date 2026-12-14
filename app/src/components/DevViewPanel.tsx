@@ -195,6 +195,44 @@ export function DevViewPanel({
 
       <EntropyChart entropy={entropy} />
 
+      {mode === 'file' && scrubResult && (
+        <div className="stack">
+          <div className="row between">
+            <span className="label">Post-Scrub Byte Entropy Delta (Before vs. Clean)</span>
+            <span className="data muted">
+              {scrubResult.before_entropy.overall_shannon.toFixed(3)} -&gt;{' '}
+              {scrubResult.verification_report.entropy.overall_shannon.toFixed(3)} b/B
+            </span>
+          </div>
+          <svg
+            className="entropy-svg"
+            viewBox="0 0 480 64"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label="Before vs after byte entropy delta"
+          >
+            <line x1="0" y1="32" x2="480" y2="32" className="entropy-gridline" />
+            {scrubResult.verification_report.entropy.block_bins.map((afterVal, i) => {
+              const beforeVal = scrubResult.before_entropy.block_bins[i] ?? afterVal;
+              const delta = afterVal - beforeVal;
+              const barH = Math.max(2, Math.min(28, Math.round(Math.abs(delta) * 7)));
+              const y = delta >= 0 ? 32 - barH : 32;
+              const step = 480 / Math.max(1, scrubResult.verification_report.entropy.block_bins.length);
+              return (
+                <rect
+                  key={i}
+                  x={Math.round(i * step)}
+                  y={y}
+                  width={Math.max(2, Math.round(step - 2))}
+                  height={barH}
+                  className={delta >= 0 ? 'entropy-bar' : 'entropy-bar entropy-bar--high'}
+                />
+              );
+            })}
+          </svg>
+        </div>
+      )}
+
       {mode === 'file' && fileReport?.bit_plane && <BitPlaneBlock stats={fileReport.bit_plane} />}
 
       <DecodedPayloadsHex payloads={payloads} />

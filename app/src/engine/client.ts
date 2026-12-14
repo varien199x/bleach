@@ -100,7 +100,7 @@ class BleachWorkerClient {
     return this.call<string>({ op: 'sanitize_filename', raw, ext });
   }
 
-  public demoBytes(kind: 'photo' | 'pdf' | 'audio'): Promise<Uint8Array> {
+  public demoBytes(kind: 'photo' | 'pdf' | 'docx' | 'audio'): Promise<Uint8Array> {
     return this.call<Uint8Array>({ op: 'demo', kind });
   }
 

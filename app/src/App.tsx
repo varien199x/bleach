@@ -352,6 +352,17 @@ export function App() {
     triggerDownload(bytes, 'text/plain;charset=utf-8', safeName);
   }, [textReport, triggerDownload]);
 
+  const handleDownloadReceipt = useCallback(async () => {
+    if (!scrubResult) return;
+    const json = `${JSON.stringify(scrubResult.receipt, null, 2)}\n`;
+    const bytes = new TextEncoder().encode(json);
+    const safeName = await bleachClient.sanitizeFilename(
+      `${fileName || 'file'}-receipt`,
+      'json',
+    );
+    triggerDownload(bytes, 'application/json;charset=utf-8', safeName);
+  }, [fileName, scrubResult, triggerDownload]);
+
   const loadDemoPhoto = useCallback(async () => {
     const bytes = await bleachClient.demoBytes('photo');
     await inspectRawFile('leica-press-proof.jpg', bytes);
@@ -365,6 +376,11 @@ export function App() {
   const loadDemoPdf = useCallback(async () => {
     const bytes = await bleachClient.demoBytes('pdf');
     await inspectRawFile('legal-brief.pdf', bytes);
+  }, [inspectRawFile]);
+
+  const loadDemoDocx = useCallback(async () => {
+    const bytes = await bleachClient.demoBytes('docx');
+    await inspectRawFile('draft-memo.docx', bytes);
   }, [inspectRawFile]);
 
   const loadDemoAudio = useCallback(async () => {
@@ -397,7 +413,7 @@ export function App() {
         ref={fileInputRef}
         type="file"
         className="sr-only"
-        accept="image/png,image/jpeg,image/webp,application/pdf,audio/wav,audio/mpeg,audio/flac,audio/mp4,.png,.jpg,.jpeg,.webp,.pdf,.wav,.mp3,.flac,.m4a,.mp4"
+        accept="image/png,image/jpeg,image/webp,image/tiff,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation,audio/wav,audio/mpeg,audio/flac,audio/mp4,.png,.jpg,.jpeg,.webp,.tif,.tiff,.pdf,.docx,.xlsx,.pptx,.wav,.mp3,.flac,.m4a,.mp4"
         onChange={(e) => void handleSelectedFile(e.target.files?.[0])}
       />
 
@@ -459,10 +475,10 @@ export function App() {
               >
                 <IconUpload />
                 <span className="dropzone-title">
-                  {busy ? 'Scanning in isolated WebAssembly worker...' : 'Drop a photo, PDF, or audio file'}
+                  {busy ? 'Scanning in isolated WebAssembly worker...' : 'Drop a photo, PDF, Office doc, or audio file'}
                 </span>
                 <span className="dropzone-sub">
-                  or click to browse · PNG · JPEG · WebP · PDF · WAV · MP3 · FLAC · M4A
+                  or click to browse · PNG · JPEG · WebP · TIFF · PDF · DOCX · XLSX · PPTX · WAV · MP3 · FLAC · M4A
                 </span>
               </div>
 
@@ -496,6 +512,10 @@ export function App() {
                 PDF
               </button>
               <span className="quiet">·</span>
+              <button type="button" className="link sm" disabled={!wasmReady || busy} onClick={() => void loadDemoDocx()}>
+                DOCX
+              </button>
+              <span className="quiet">·</span>
               <button type="button" className="link sm" disabled={!wasmReady || busy} onClick={() => void loadDemoAudio()}>
                 Audio
               </button>
@@ -511,15 +531,19 @@ export function App() {
                 <div className="row">
                   <span
                     className={
-                      scrubResult && scrubResult.surviving_findings === 0
-                        ? 'state state--ok'
+                      scrubResult
+                        ? scrubResult.verified_clean
+                          ? 'state state--ok'
+                          : 'state state--err'
                         : fileReport.findings.length > 0
                           ? 'state state--err'
                           : 'state state--ok'
                     }
                   >
-                    {scrubResult && scrubResult.surviving_findings === 0
-                      ? `Clean copy verified — ${scrubResult.removed_findings} removed, 0 surviving`
+                    {scrubResult
+                      ? scrubResult.verified_clean
+                        ? `Clean copy verified — ${scrubResult.removed_findings} removed, 0 surviving`
+                        : `Partial scrub — ${scrubResult.total_post_scrub_findings} finding(s) remained`
                       : fileReport.findings.length > 0
                         ? `${fileReport.findings.length} hidden artifact${fileReport.findings.length === 1 ? '' : 's'} found`
                         : 'Clean — 0 hidden artifacts found'}
@@ -529,6 +553,12 @@ export function App() {
                   {fileName} · {fileReport.format.toUpperCase()} · {formatBytes(fileReport.byte_size)}
                   {scrubResult ? ` -> ${formatBytes(scrubResult.sterile_bytes)}` : ''}
                 </p>
+                {scrubResult && scrubResult.verified_clean && (
+                  <p className="hint">
+                    Container metadata purged. Visible content, robust watermarks, and downstream platforms can still
+                    identify files.
+                  </p>
+                )}
               </div>
 
               <div className="action-controls">
@@ -553,15 +583,25 @@ export function App() {
                   </label>
                 )}
                 {scrubResult ? (
-                  <button
-                    type="button"
-                    className="btn btn--ok btn--lg"
-                    disabled={busy}
-                    onClick={() => void handleRedownloadSterile()}
-                  >
-                    <IconCheck />
-                    Download Clean Copy Again
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="link sm"
+                      disabled={busy}
+                      onClick={() => void handleDownloadReceipt()}
+                    >
+                      Receipt (.json)
+                    </button>
+                    <button
+                      type="button"
+                      className={scrubResult.verified_clean ? 'btn btn--ok btn--lg' : 'btn btn--lg'}
+                      disabled={busy}
+                      onClick={() => void handleRedownloadSterile()}
+                    >
+                      <IconCheck />
+                      Download Clean Copy Again
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"

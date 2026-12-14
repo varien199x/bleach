@@ -1,5 +1,6 @@
 import {
   demo_audio_bytes,
+  demo_docx_bytes,
   demo_image_bytes,
   demo_pdf_bytes,
   demo_text,
@@ -18,7 +19,11 @@ export type FileFormat =
   | 'png'
   | 'jpeg'
   | 'webp'
+  | 'tiff'
   | 'pdf'
+  | 'docx'
+  | 'xlsx'
+  | 'pptx'
   | 'wav'
   | 'mp3'
   | 'flac'
@@ -97,6 +102,25 @@ export interface ScrubOptions {
   pdf_nuclear_flatten: boolean;
 }
 
+export interface ScrubReceipt {
+  schema: string;
+  tool: string;
+  tool_version: string;
+  input_format: FileFormat;
+  output_format: FileFormat;
+  input_bytes: number;
+  output_bytes: number;
+  input_sha256: string;
+  output_sha256: string;
+  detected_findings: number;
+  removed_findings: number;
+  surviving_findings: number;
+  total_post_scrub_findings: number;
+  verified_clean: boolean;
+  options: ScrubOptions;
+  notes: string[];
+}
+
 export interface ScrubResult {
   output_format: FileFormat;
   output_mime: string;
@@ -106,9 +130,14 @@ export interface ScrubResult {
   bytes_removed: number;
   original_sha256: string;
   sterile_sha256: string;
+  detected_findings: number;
   removed_findings: number;
   surviving_findings: number;
+  total_post_scrub_findings: number;
+  verified_clean: boolean;
+  before_entropy: EntropyProfile;
   verification_report: FileReport;
+  receipt: ScrubReceipt;
   notes: string[];
 }
 
@@ -241,6 +270,11 @@ export function generateDemoImageWasm(): Uint8Array {
 export function generateDemoPdfWasm(): Uint8Array {
   ensureWasmReady();
   return demo_pdf_bytes();
+}
+
+export function generateDemoDocxWasm(): Uint8Array {
+  ensureWasmReady();
+  return demo_docx_bytes();
 }
 
 export function generateDemoAudioWasm(): Uint8Array {

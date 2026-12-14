@@ -224,31 +224,42 @@ fn is_cyrillic_or_greek(ch: char) -> bool {
     (0x0370..=0x03FF).contains(&cp) || (0x0400..=0x052F).contains(&cp)
 }
 
-fn is_homoglyph_trap(chars: &[char], idx: usize, latin_dominant: bool) -> bool {
-    let ch = chars[idx];
-    if confusable_to_latin(ch).is_none() {
-        return false;
+/// Single-pass O(N) precomputation identifying every character belonging to a mixed-script
+/// or Latin-context confusable word, preventing O(N^2) worst-case thrashing on adversarial inputs.
+fn compute_homoglyph_mask(chars: &[char], latin_dominant: bool) -> Vec<bool> {
+    let n = chars.len();
+    let mut mask = vec![false; n];
+    let mut i = 0usize;
+    while i < n {
+        if !chars[i].is_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut has_ascii_latin = false;
+        let mut all_confusable = true;
+        while i < n && chars[i].is_alphabetic() {
+            let c = chars[i];
+            if c.is_ascii_alphabetic() {
+                has_ascii_latin = true;
+                all_confusable = false;
+            } else if confusable_to_latin(c).is_none() {
+                all_confusable = false;
+            }
+            i += 1;
+        }
+        if has_ascii_latin || (latin_dominant && all_confusable) {
+            for idx in start..i {
+                if confusable_to_latin(chars[idx]).is_some() {
+                    mask[idx] = true;
+                }
+            }
+        }
     }
-    let mut start = idx;
-    while start > 0 && chars[start - 1].is_alphabetic() {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < chars.len() && chars[end].is_alphabetic() {
-        end += 1;
-    }
-    let word = &chars[start..end];
-    let has_ascii_latin = word.iter().any(|c| c.is_ascii_alphabetic());
-    if has_ascii_latin {
-        return true;
-    }
-    if latin_dominant && word.iter().all(|c| confusable_to_latin(*c).is_some()) {
-        return true;
-    }
-    false
+    mask
 }
 
-fn classify_char(ch: char, chars: &[char], idx: usize, latin_dominant: bool) -> Option<ClassifiedChar> {
+fn classify_char(ch: char, is_homoglyph: bool) -> Option<ClassifiedChar> {
     let cp = ch as u32;
 
     // 1. Unicode Tag Block (U+E0000..=U+E007F)
@@ -384,8 +395,8 @@ fn classify_char(ch: char, chars: &[char], idx: usize, latin_dominant: bool) -> 
         });
     }
 
-    // 7. Mixed-script Cyrillic/Greek homoglyph substitutions
-    if is_homoglyph_trap(chars, idx, latin_dominant)
+    // 7. Mixed-script Cyrillic/Greek homoglyph substitutions (O(1) lookup from O(N) mask)
+    if is_homoglyph
         && let Some((latin, desc)) = confusable_to_latin(ch) {
             return Some(ClassifiedChar {
                 kind: TextTrapKind::Homoglyph,
@@ -693,6 +704,7 @@ pub fn inspect_and_scrub_text(input: &str) -> Result<TextReport, BleachError> {
     let latin_count = chars.iter().filter(|c| c.is_ascii_alphabetic()).count();
     let cyr_grk_count = chars.iter().filter(|c| is_cyrillic_or_greek(**c)).count();
     let latin_dominant = latin_count >= cyr_grk_count && latin_count > 0;
+    let homoglyph_mask = compute_homoglyph_mask(&chars, latin_dominant);
 
     let mut findings = Vec::new();
     let mut tokens: Vec<TextToken> = Vec::new();
@@ -762,7 +774,7 @@ pub fn inspect_and_scrub_text(input: &str) -> Result<TextReport, BleachError> {
                     continue;
                 }
 
-        if let Some(classified) = classify_char(ch, &chars, idx, latin_dominant) {
+        if let Some(classified) = classify_char(ch, homoglyph_mask[idx]) {
             if !plain_buf.is_empty() {
                 tokens.push(TextToken {
                     text: std::mem::take(&mut plain_buf),

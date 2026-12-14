@@ -12,36 +12,40 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
 
-      - name: Install wasm-bindgen-cli
+      - name: Install wasm-bindgen-cli (exact guest match)
         run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
-      - name: Run Rust workspace tests & clippy
-        run: |
-          cargo test --workspace
-          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Assert wasm-bindgen host == guest version
+        run: node scripts/check-wasm-bindgen.mjs
 
-      - name: Build WASM, CLI, and web app
+      - name: Run Rust workspace tests & strict clippy
+        run: |
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Build WASM, CLI, and web app (--locked)
         run: |
           npm --prefix app ci
           npm run build
 
-      - name: Run Vitest integration & CSP tests
+      - name: Run Vitest integration & exact CSP equality tests
         run: npm --prefix app run test
 
       - name: Production dependency audit
         run: npm --prefix app audit --omit=dev
 
-      - name: Run headless Chrome E2E verification
+      - name: Run adversarial headless Chrome E2E verification
         run: node scripts/e2e-browser.mjs

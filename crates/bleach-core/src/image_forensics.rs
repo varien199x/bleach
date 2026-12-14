@@ -1,5 +1,5 @@
 use crate::{
-    BitPlaneStats, BleachError, DecodedPayload, FileFormat, FileReport, Finding,
+    BitPlaneStats, BleachError, DecompressBudget, DecodedPayload, FileFormat, FileReport, Finding,
     MAX_DECOMPRESSED_BYTES, MAX_IMAGE_PIXELS, ScrubOptions, Severity, fill_csprng,
     finalize_report, hex_excerpt, sanitize_display_string,
 };
@@ -7,7 +7,8 @@ use flate2::read::ZlibDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, DynamicImage, ImageEncoder, ImageReader, Limits};
-use std::io::{Cursor, Read};
+use std::collections::BTreeSet;
+use std::io::Cursor;
 
 #[derive(Default)]
 struct ExifParseResult {
@@ -75,10 +76,15 @@ fn parse_exif_ifd(
     ifd_off: usize,
     le: bool,
     kind: &str,
+    depth: usize,
+    visited: &mut BTreeSet<usize>,
     findings: &mut Vec<Finding>,
     seq: &mut usize,
     res: &mut ExifParseResult,
 ) {
+    if depth > 4 || !visited.insert(ifd_off) {
+        return;
+    }
     let Some(entry_count) = read_u16(tiff, ifd_off, le) else {
         return;
     };
@@ -110,18 +116,21 @@ fn parse_exif_ifd(
         let Some(count) = read_u32(tiff, entry_off + 4, le) else {
             break;
         };
-        let unit = exif_type_size(ty);
-        let Some(total_bytes) = (count as usize).checked_mul(unit) else {
-            continue;
-        };
-        let val_off = if total_bytes <= 4 {
-            entry_off + 8
+        let unit = exif_type_size(ty) as u128;
+        let total_bytes_u128 = (count as u128).saturating_mul(unit);
+        let val_off_u128 = if total_bytes_u128 <= 4 {
+            (entry_off + 8) as u128
         } else {
             match read_u32(tiff, entry_off + 8, le) {
-                Some(o) => o as usize,
+                Some(o) => o as u128,
                 None => continue,
             }
         };
+        if val_off_u128.saturating_add(total_bytes_u128.min(65_536)) > tiff.len() as u128 {
+            continue;
+        }
+        let val_off = val_off_u128 as usize;
+        let total_bytes = total_bytes_u128.min(usize::MAX as u128) as usize;
 
         if kind == "IFD0" && tag == 0x8769 {
             if let Some(sub) = read_u32(tiff, entry_off + 8, le) {
@@ -131,6 +140,8 @@ fn parse_exif_ifd(
                     sub as usize,
                     le,
                     "ExifIFD",
+                    depth + 1,
+                    visited,
                     findings,
                     seq,
                     res,
@@ -146,6 +157,8 @@ fn parse_exif_ifd(
                     sub as usize,
                     le,
                     "GPS",
+                    depth + 1,
+                    visited,
                     findings,
                     seq,
                     res,
@@ -191,12 +204,21 @@ fn parse_exif_ifd(
             0xA435 => Some(("EXIF Lens Serial Number", Severity::Critical, "EXIF")),
             0x9286 => Some(("EXIF User Comment", Severity::Warning, "EXIF")),
             0x927C => Some(("EXIF Camera MakerNote (Proprietary Sensor/Shutter Data)", Severity::Critical, "EXIF")),
+            0x02BC => Some(("TIFF Embedded Adobe XMP Metadata (Tag 0x02BC)", Severity::Critical, "XMP")),
+            0x83BB => Some(("TIFF Embedded IPTC Metadata (Tag 0x83BB)", Severity::Warning, "IPTC")),
+            0x8773 => Some(("TIFF Embedded ICC Color Profile (Tag 0x8773)", Severity::Info, "ICC")),
             _ => None,
         };
 
         if let Some((title, severity, category)) = tag_meta {
             let value = if tag == 0x927C {
                 Some(format!("Proprietary camera MakerNote blob ({total_bytes} bytes — may embed internal serial & shutter count)"))
+            } else if tag == 0x02BC {
+                tiff.get(val_off..val_off.saturating_add(total_bytes.min(8192)).min(tiff.len()))
+                    .map(|raw| extract_xmp_summary(&String::from_utf8_lossy(raw)))
+                    .filter(|s| !s.is_empty())
+            } else if tag == 0x83BB || tag == 0x8773 {
+                Some(format!("{total_bytes} bytes of embedded metadata"))
             } else if ty == 2 {
                 read_exif_ascii(tiff, val_off, count as usize)
             } else if tag == 0x9286 {
@@ -319,12 +341,15 @@ fn parse_exif_tiff(
     let Some(ifd0) = read_u32(tiff, 4, le) else {
         return res;
     };
+    let mut visited = BTreeSet::new();
     parse_exif_ifd(
         tiff,
         base_offset,
         ifd0 as usize,
         le,
         "IFD0",
+        0,
+        &mut visited,
         findings,
         seq,
         &mut res,
@@ -433,6 +458,7 @@ fn inspect_png(
     let mut orientation = None;
     let mut pos = 8usize;
     let mut iend_end: Option<usize> = None;
+    let mut budget = DecompressBudget::default();
 
     while pos + 12 <= data.len() {
         let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
@@ -519,9 +545,7 @@ fn inspect_png(
                 if let Some(nul) = payload.iter().position(|&b| b == 0) {
                     let kw = sanitize_display_string(&String::from_utf8_lossy(&payload[..nul]), 64);
                     let compressed = payload.get(nul + 2..).unwrap_or(&[]);
-                    let mut dec = ZlibDecoder::new(compressed).take(MAX_DECOMPRESSED_BYTES as u64);
-                    let mut inflated = Vec::new();
-                    let _ = dec.read_to_end(&mut inflated);
+                    let inflated = budget.read_bounded(ZlibDecoder::new(compressed), MAX_DECOMPRESSED_BYTES);
                     let val = sanitize_display_string(&String::from_utf8_lossy(&inflated), 240);
                     *seq += 1;
                     if !summary_tags.iter().any(|t| t == "PNG TEXT") {
@@ -558,10 +582,7 @@ fn inspect_png(
                                 text_bytes = after_lang.get(n3 + 1..).unwrap_or(&[]);
                             }
                 let decoded_buf: Vec<u8> = if comp_flag == 1 && comp_method == 0 {
-                    let mut dec = ZlibDecoder::new(text_bytes).take(MAX_DECOMPRESSED_BYTES as u64);
-                    let mut inflated = Vec::new();
-                    let _ = dec.read_to_end(&mut inflated);
-                    inflated
+                    budget.read_bounded(ZlibDecoder::new(text_bytes), MAX_DECOMPRESSED_BYTES)
                 } else {
                     text_bytes.to_vec()
                 };
@@ -1066,6 +1087,7 @@ fn decode_image_bounded(data: &[u8], format: FileFormat) -> Result<DynamicImage,
         FileFormat::Png => image::ImageFormat::Png,
         FileFormat::Jpeg => image::ImageFormat::Jpeg,
         FileFormat::Webp => image::ImageFormat::WebP,
+        FileFormat::Tiff => image::ImageFormat::Tiff,
         _ => return Err(BleachError::UnsupportedFormat),
     };
 
@@ -1208,6 +1230,14 @@ pub fn inspect_image(data: &[u8], format: FileFormat) -> Result<FileReport, Blea
         FileFormat::Webp => {
             inspect_webp(data, &mut findings, &mut decoded_payloads, &mut summary_tags, &mut seq);
         }
+        FileFormat::Tiff => {
+            let res = parse_exif_tiff(data, 0, &mut findings, &mut seq);
+            for t in res.summary_tags {
+                if !summary_tags.contains(&t) {
+                    summary_tags.push(t);
+                }
+            }
+        }
         _ => return Err(BleachError::UnsupportedFormat),
     }
 
@@ -1257,6 +1287,9 @@ pub fn scrub_image(
             &mut dummy_tags,
             &mut dummy_seq,
         ),
+        FileFormat::Tiff => {
+            parse_exif_tiff(data, 0, &mut dummy_findings, &mut dummy_seq).orientation
+        }
         _ => return Err(BleachError::UnsupportedFormat),
     };
 
@@ -1329,10 +1362,18 @@ pub fn scrub_image(
     let mut out = Vec::new();
     match output_format {
         FileFormat::Jpeg => {
+            // Randomize JPEG quality in [89..=95] via fail-closed CSPRNG so BLEACH exports
+            // do not carry a single constant quantization-table fingerprint.
+            let mut q_rand = [0u8; 1];
+            fill_csprng(&mut q_rand)?;
+            let quality = 89 + (q_rand[0] % 7);
             let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
-            let mut enc = JpegEncoder::new_with_quality(&mut out, 92);
+            let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
             enc.encode(rgb.as_raw(), w, h, ColorType::Rgb8.into())
                 .map_err(|e| BleachError::EncodeError(e.to_string()))?;
+            notes.push(format!(
+                "Re-encoded JPEG with CSPRNG-jittered quality ({quality}) to prevent uniform encoder fingerprinting."
+            ));
         }
         _ => {
             let enc = PngEncoder::new_with_quality(

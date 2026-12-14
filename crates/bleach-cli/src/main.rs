@@ -1,5 +1,6 @@
 use bleach_core::demo::{
-    generate_demo_audio, generate_demo_image, generate_demo_pdf, generate_demo_text,
+    generate_demo_audio, generate_demo_docx, generate_demo_image, generate_demo_pdf,
+    generate_demo_text,
 };
 use bleach_core::text::inspect_and_scrub_text;
 use bleach_core::{ScrubOptions, Severity, inspect_file, sanitize_filename, scrub_file};
@@ -23,19 +24,25 @@ struct Cli {
 enum Commands {
     /// Inspect a file and report all invisible tracking artifacts & metadata
     Inspect {
-        /// Path to PNG, JPEG, WebP, PDF, WAV, MP3, FLAC, or MP4/M4A file
+        /// Path to PNG, JPEG, WebP, TIFF, PDF, DOCX, XLSX, PPTX, WAV, MP3, FLAC, or MP4/M4A file
         file: PathBuf,
         /// Output full forensic JSON report
         #[arg(long)]
         json: bool,
     },
-    /// Rebuild a sterile copy of a file and verify 0 surviving metadata artifacts
+    /// Rebuild a sterile copy of a file (or directory with --batch) and verify 0 surviving artifacts
     Scrub {
-        /// Input file path
+        /// Input file path (or directory when --batch is set)
         file: PathBuf,
-        /// Output path (defaults to <stem>-bleach.<ext> alongside input)
+        /// Output file path (or output directory when --batch is set)
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Process all supported files inside the given directory
+        #[arg(long)]
+        batch: bool,
+        /// Write an auditable JSON scrub receipt (`bleach.receipt.v1`) to this path
+        #[arg(long)]
+        receipt: Option<PathBuf>,
         /// Images: apply CSPRNG-seeded ±2 LSB perturbation to disrupt PRNU/perceptual hashes
         #[arg(long)]
         prnu: bool,
@@ -75,6 +82,7 @@ enum DemoKind {
     Text,
     Image,
     Pdf,
+    Docx,
     Audio,
 }
 
@@ -86,17 +94,19 @@ fn severity_tag(s: Severity) -> &'static str {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+/// Returns ExitCode::SUCCESS (0) when verified clean, ExitCode::from(2) when residual findings remain.
+fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Commands::Inspect { file, json } => {
-            let bytes = fs::read(&file).map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+            let bytes =
+                fs::read(&file).map_err(|e| format!("failed to read {}: {e}", file.display()))?;
             let report = inspect_file(&bytes).map_err(|e| e.to_string())?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
                 );
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             println!(
                 "BLEACH X-RAY | {} | {} bytes | sha256:{}",
@@ -128,22 +138,98 @@ fn run(cli: Cli) -> Result<(), String> {
                     p.scheme, p.offset, p.decoded_text
                 );
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Scrub {
             file,
             out,
+            batch,
+            receipt,
             prnu,
             jpeg,
             nuclear,
             json,
         } => {
-            let bytes = fs::read(&file).map_err(|e| format!("failed to read {}: {e}", file.display()))?;
             let opts = ScrubOptions {
                 prnu_perturbation: prnu,
                 prefer_jpeg: jpeg,
                 pdf_nuclear_flatten: nuclear,
             };
+
+            if batch {
+                if !file.is_dir() {
+                    return Err(format!("--batch requires a directory, got {}", file.display()));
+                }
+                let out_dir = out.unwrap_or_else(|| file.join("bleach-clean"));
+                fs::create_dir_all(&out_dir)
+                    .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+                let mut receipts = Vec::new();
+                let mut any_residual = false;
+
+                for entry in fs::read_dir(&file).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let bytes = match fs::read(&path) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    };
+                    match scrub_file(&bytes, opts) {
+                        Ok((sterile, result)) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file");
+                            let target =
+                                out_dir.join(sanitize_filename(fname, &result.output_extension));
+                            fs::write(&target, &sterile).map_err(|e| {
+                                format!("failed to write {}: {e}", target.display())
+                            })?;
+                            if !result.verified_clean {
+                                any_residual = true;
+                            }
+                            if !json {
+                                println!(
+                                    "[{}] {} -> {} (removed {}, surviving {})",
+                                    if result.verified_clean { "CLEAN" } else { "PARTIAL" },
+                                    path.display(),
+                                    target.display(),
+                                    result.removed_findings,
+                                    result.total_post_scrub_findings
+                                );
+                            }
+                            receipts.push(result.receipt);
+                        }
+                        Err(err) => {
+                            if !json {
+                                eprintln!("[SKIP] {} — {err}", path.display());
+                            }
+                        }
+                    }
+                }
+                if let Some(r_path) = receipt {
+                    let body = serde_json::to_string_pretty(&receipts)
+                        .map_err(|e| e.to_string())?;
+                    fs::write(&r_path, body)
+                        .map_err(|e| format!("failed to write receipt {}: {e}", r_path.display()))?;
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&receipts).map_err(|e| e.to_string())?
+                    );
+                }
+                return Ok(if any_residual {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::SUCCESS
+                });
+            }
+
+            let bytes =
+                fs::read(&file).map_err(|e| format!("failed to read {}: {e}", file.display()))?;
             let (sterile, result) = scrub_file(&bytes, opts).map_err(|e| e.to_string())?;
             let out_path = match out {
                 Some(p) => p,
@@ -160,6 +246,12 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             fs::write(&out_path, &sterile)
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            if let Some(r_path) = receipt {
+                let body = serde_json::to_string_pretty(&result.receipt)
+                    .map_err(|e| e.to_string())?;
+                fs::write(&r_path, body)
+                    .map_err(|e| format!("failed to write receipt {}: {e}", r_path.display()))?;
+            }
             if json {
                 println!(
                     "{}",
@@ -167,20 +259,30 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             } else {
                 println!(
-                    "BLEACH STERILE EXPORT -> {}",
+                    "BLEACH {} -> {}",
+                    if result.verified_clean {
+                        "STERILE EXPORT"
+                    } else {
+                        "PARTIAL EXPORT (RESIDUAL FINDINGS REMAIN)"
+                    },
                     out_path.display()
                 );
                 println!(
-                    "  Removed {} artifacts | Surviving: {} | Size: {} -> {} bytes (delta {:+}B)",
+                    "  Detected {} | Removed {} | Post-scrub remaining: {} | Size: {} -> {} bytes (delta {:+}B)",
+                    result.detected_findings,
                     result.removed_findings,
-                    result.surviving_findings,
+                    result.total_post_scrub_findings,
                     result.original_bytes,
                     result.sterile_bytes,
                     -result.bytes_removed
                 );
                 println!("  SHA-256: {}", result.sterile_sha256);
             }
-            Ok(())
+            Ok(if result.verified_clean {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
         }
         Commands::Text {
             input,
@@ -210,20 +312,25 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 println!("--- STERILE OUTPUT ---\n{}", report.sterile_text);
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Demo { kind, out } => {
             let (default_name, bytes) = match kind {
                 DemoKind::Text => ("bleach-demo-text.txt", generate_demo_text().into_bytes()),
                 DemoKind::Image => ("bleach-demo-photo.jpg", generate_demo_image()),
                 DemoKind::Pdf => ("bleach-demo-doc.pdf", generate_demo_pdf()),
+                DemoKind::Docx => ("bleach-demo-memo.docx", generate_demo_docx()),
                 DemoKind::Audio => ("bleach-demo-audio.wav", generate_demo_audio()),
             };
             let target = out.unwrap_or_else(|| PathBuf::from(default_name));
             fs::write(&target, &bytes)
                 .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
-            println!("Wrote booby-trapped demo sample ({} bytes) to {}", bytes.len(), target.display());
-            Ok(())
+            println!(
+                "Wrote booby-trapped demo sample ({} bytes) to {}",
+                bytes.len(),
+                target.display()
+            );
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -231,7 +338,7 @@ fn run(cli: Cli) -> Result<(), String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(msg) => {
             eprintln!("bleach error: {msg}");
             ExitCode::FAILURE
