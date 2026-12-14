@@ -1,0 +1,8 @@
+/target
+/app/node_modules
+/app/dist
+/app/src/wasm/bleach_wasm*
+/app/src/wasm/wasm_bytes.ts
+.DS_Store
+Thumbs.db
+*.log

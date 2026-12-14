@@ -1,0 +1,15 @@
+[package]
+name = "bleach-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline CLI for BLEACH forensic X-ray and sterile file/text rebuilder"
+
+[[bin]]
+name = "bleach"
+path = "src/main.rs"
+
+[dependencies]
+bleach-core = { path = "../bleach-core" }
+clap = { version = "4.5", features = ["derive"] }
+serde_json = { workspace = true }

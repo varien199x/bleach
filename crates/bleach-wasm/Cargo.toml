@@ -1,0 +1,15 @@
+[package]
+name = "bleach-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly bindings for BLEACH forensic X-ray and sterile rebuilder"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bleach-core = { path = "../bleach-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Rust workspace tests & clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build WASM, CLI, and web app
+        run: |
+          npm --prefix app ci
+          npm run build
+
+      - name: Run Vitest integration & CSP tests
+        run: npm --prefix app run test
+
+      - name: Production dependency audit
+        run: npm --prefix app audit --omit=dev
+
+      - name: Run headless Chrome E2E verification
+        run: node scripts/e2e-browser.mjs
