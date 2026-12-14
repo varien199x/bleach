@@ -9,7 +9,7 @@ description = "WebAssembly bindings for BLEACH forensic X-ray and sterile rebuil
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-bleach-core = { path = "../bleach-core" }
+bleach-core = { path = "../bleach-core", version = "1.0.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 wasm-bindgen = { workspace = true }

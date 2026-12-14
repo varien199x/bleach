@@ -10,6 +10,6 @@ name = "bleach"
 path = "src/main.rs"
 
 [dependencies]
-bleach-core = { path = "../bleach-core" }
+bleach-core = { path = "../bleach-core", version = "1.0.0" }
 clap = { version = "4.5", features = ["derive"] }
 serde_json = { workspace = true }
