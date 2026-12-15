@@ -7,8 +7,8 @@ use bleach_core::text::{
 };
 use bleach_core::receipt::canonical_payload_bytes;
 use bleach_core::{
-    BleachError, FileFormat, ScrubOptions, compute_batch_manifest_sha256, inspect_file,
-    sanitize_filename, scrub_file, scrub_file_with_key, verify_receipt_json,
+    BleachError, FileFormat, ProvenanceClass, ScrubOptions, compute_batch_manifest_sha256,
+    inspect_file, sanitize_filename, scrub_file, scrub_file_with_key, verify_receipt_json,
 };
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -1185,4 +1185,131 @@ trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
     .expect("nuclear flatten keyword pdf");
     assert_eq!(pdf_res.surviving_findings, 0);
     assert!(pdf_res.verified_clean);
+}
+
+#[test]
+fn provenance_distinguishes_scripted_vs_organic_ooxml_docx() {
+    // 1. Scripted minimal python-docx DOCX: 1980-01-01 timestamps, TotalTime=0, created==modified, 0 rsids, minimal skeleton
+    let ct = b"<Types/>";
+    let core_script = br#"<cp:coreProperties><dcterms:created>2026-12-14T10:00:00Z</dcterms:created><dcterms:modified>2026-12-14T10:00:00Z</dcterms:modified><cp:revision>1</cp:revision></cp:coreProperties>"#;
+    let app_script = br#"<Properties><Application>python-docx 1.1</Application><TotalTime>0</TotalTime></Properties>"#;
+    let doc_script = b"<w:document><w:body><w:p><w:r><w:t>Auto-generated report</w:t></w:r></w:p></w:body></w:document>";
+    let scripted_docx = build_raw_zip(&[
+        ("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)),
+        ("docProps/core.xml", 0, core_script, core_script.len() as u32, test_crc32(core_script)),
+        ("docProps/app.xml", 0, app_script, app_script.len() as u32, test_crc32(app_script)),
+        ("word/document.xml", 0, doc_script, doc_script.len() as u32, test_crc32(doc_script)),
+    ]);
+    let s_rep = inspect_file(&scripted_docx).expect("inspect scripted docx");
+    let s_prov = s_rep.provenance.expect("provenance required");
+    assert_eq!(s_prov.classification, ProvenanceClass::ProgrammaticOrScrubbed);
+    assert!(s_prov.automation_score >= 85, "expected high automation score, got {}", s_prov.automation_score);
+    assert!(s_prov.signals.iter().any(|s| s.id == "ooxml.scripted_generator_app"));
+    assert!(s_prov.signals.iter().any(|s| s.id == "ooxml.zero_rsid_entropy"));
+
+    // 2. Organic multi-session Word DOCX: full GUI boilerplate, TotalTime=42, revision=9, 5 distinct w:rsidR IDs
+    let core_org = br#"<cp:coreProperties><dcterms:created>2026-11-01T09:00:00Z</dcterms:created><dcterms:modified>2026-12-14T18:30:00Z</dcterms:modified><cp:revision>9</cp:revision></cp:coreProperties>"#;
+    let app_org = br#"<Properties><Application>Microsoft Office Word</Application><TotalTime>42</TotalTime></Properties>"#;
+    let doc_org = br#"<w:document><w:body>
+        <w:p w:rsidR="00A1B2C3"><w:r><w:t>Draft one</w:t></w:r></w:p>
+        <w:p w:rsidR="00D4E5F6"><w:r><w:t>Edited later</w:t></w:r></w:p>
+        <w:p w:rsidR="00112233"><w:r><w:t>Third session</w:t></w:r></w:p>
+        <w:p w:rsidR="00445566"><w:r><w:t>Fourth session</w:t></w:r></w:p>
+        <w:p w:rsidR="00778899"><w:r><w:t>Final review</w:t></w:r></w:p>
+    </w:body></w:document>"#;
+    let organic_docx = build_raw_zip(&[
+        ("[Content_Types].xml", 0, ct, ct.len() as u32, test_crc32(ct)),
+        ("docProps/core.xml", 0, core_org, core_org.len() as u32, test_crc32(core_org)),
+        ("docProps/app.xml", 0, app_org, app_org.len() as u32, test_crc32(app_org)),
+        ("word/document.xml", 0, doc_org, doc_org.len() as u32, test_crc32(doc_org)),
+        ("word/styles.xml", 0, b"<w:styles/>", 11, test_crc32(b"<w:styles/>")),
+        ("word/fontTable.xml", 0, b"<w:fonts/>", 10, test_crc32(b"<w:fonts/>")),
+        ("word/settings.xml", 0, b"<w:settings/>", 13, test_crc32(b"<w:settings/>")),
+        ("word/theme/theme1.xml", 0, b"<a:theme/>", 10, test_crc32(b"<a:theme/>")),
+    ]);
+    let o_rep = inspect_file(&organic_docx).expect("inspect organic docx");
+    let o_prov = o_rep.provenance.expect("provenance required");
+    assert!(
+        o_prov.automation_score < s_prov.automation_score,
+        "organic docx ({}) must score lower than scripted docx ({})",
+        o_prov.automation_score,
+        s_prov.automation_score
+    );
+    assert!(o_prov.signals.iter().any(|s| s.id == "ooxml.multi_session_rsid"));
+    assert!(o_prov.signals.iter().any(|s| s.id == "ooxml.full_office_boilerplate"));
+}
+
+#[test]
+fn provenance_distinguishes_scripted_pdf_and_ai_png_and_wav_dsp() {
+    // 1. Scripted ReportLab single-revision sequential PDF
+    let scripted_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n\
+4 0 obj\n<< /Producer (ReportLab PDF Library 4.2) /CreationDate (D:20261214100000Z) /ModDate (D:20261214100000Z) >>\nendobj\n\
+xref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000180 00000 n \n\
+trailer\n<< /Size 5 /Root 1 0 R /Info 4 0 R >>\nstartxref\n300\n%%EOF\n";
+    let pdf_rep = inspect_file(scripted_pdf).expect("inspect scripted pdf");
+    let pdf_prov = pdf_rep.provenance.expect("pdf provenance");
+    assert_eq!(pdf_prov.classification, ProvenanceClass::ProgrammaticOrScrubbed);
+    assert!(pdf_prov.signals.iter().any(|s| s.id == "pdf.monotonic_xref_zero_free"));
+    assert!(pdf_prov.signals.iter().any(|s| s.id == "pdf.scripted_producer"));
+
+    // 2. AI PNG with ComfyUI/Stable Diffusion `parameters` tEXt chunk + 512x512 grid
+    let pixels = vec![128u8; 512 * 512 * 3];
+    let mut base_png = Vec::new();
+    PngEncoder::new(&mut base_png)
+        .write_image(&pixels, 512, 512, ColorType::Rgb8.into())
+        .expect("encode 512x512 png");
+    let mut ai_png = Vec::new();
+    ai_png.extend_from_slice(&base_png[..33]);
+    let kw = b"parameters\0a neon cybernetic owl, Steps: 30, Sampler: DPM++ 2M, ComfyUI";
+    ai_png.extend_from_slice(&(kw.len() as u32).to_be_bytes());
+    ai_png.extend_from_slice(b"tEXt");
+    ai_png.extend_from_slice(kw);
+    ai_png.extend_from_slice(&0u32.to_be_bytes());
+    ai_png.extend_from_slice(&base_png[33..]);
+
+    let png_rep = inspect_file(&ai_png).expect("inspect ai png");
+    let png_prov = png_rep.provenance.expect("png provenance");
+    assert_eq!(png_prov.classification, ProvenanceClass::SyntheticConfirmed);
+    assert!(png_prov.signals.iter().any(|s| s.id == "img.ai_generator_metadata"));
+    assert!(png_prov.signals.iter().any(|s| s.id == "img.power64_dimensions"));
+
+    // 3. Synthetic 48 kHz WAV: exact 1.000s (48,000 samples), digital-zero silence gap, pure 1 kHz tone (brickwall >12 kHz)
+    let sr = 48_000u32;
+    let total_samples = sr as usize;
+    let mut pcm = Vec::with_capacity(total_samples * 2);
+    for i in 0..total_samples {
+        let s: i16 = if (20_000..22_000).contains(&i) {
+            0 // 2000-sample bit-exact digital zero silence gap
+        } else {
+            ((2.0 * std::f64::consts::PI * 1000.0 * i as f64 / sr as f64).sin() * 16000.0) as i16
+        };
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    let data_len = pcm.len() as u32;
+    let riff_len = 4 + 24 + 8 + data_len;
+    let mut wav = Vec::with_capacity(riff_len as usize + 8);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&pcm);
+
+    let wav_rep = inspect_file(&wav).expect("inspect synthetic wav");
+    let wav_prov = wav_rep.provenance.expect("wav provenance");
+    assert_eq!(wav_prov.classification, ProvenanceClass::ProgrammaticOrScrubbed);
+    assert!(wav_prov.signals.iter().any(|s| s.id == "aud.exact_integer_duration"));
+    assert!(wav_prov.signals.iter().any(|s| s.id == "aud.digital_zero_silence"));
+    assert!(wav_prov.signals.iter().any(|s| s.id == "aud.spectral_brickwall"));
 }

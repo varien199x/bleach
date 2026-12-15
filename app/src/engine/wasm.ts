@@ -81,6 +81,29 @@ export interface BitPlaneStats {
   note: string;
 }
 
+export type ProvenanceClass =
+  | 'organic_interactive'
+  | 'mixed_or_inconclusive'
+  | 'programmatic_or_scrubbed'
+  | 'synthetic_confirmed';
+
+export type SignalDirection = 'automated' | 'organic' | 'neutral';
+
+export interface ProvenanceSignal {
+  id: string;
+  direction: SignalDirection;
+  weight: number;
+  title: string;
+  evidence: string;
+}
+
+export interface ProvenanceAnalysis {
+  classification: ProvenanceClass;
+  automation_score: number;
+  summary: string;
+  signals: ProvenanceSignal[];
+}
+
 export interface FileReport {
   format: FileFormat;
   category: string;
@@ -94,6 +117,7 @@ export interface FileReport {
   decoded_payloads: DecodedPayload[];
   entropy: EntropyProfile;
   bit_plane: BitPlaneStats | null;
+  provenance: ProvenanceAnalysis | null;
   summary_tags: string[];
 }
 

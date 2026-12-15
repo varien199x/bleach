@@ -282,6 +282,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     p.scheme, p.offset, p.decoded_text
                 );
             }
+            if let Some(ref prov) = report.provenance {
+                println!(
+                    "Kinematics: {:?} ({}/100) — {}",
+                    prov.classification, prov.automation_score, prov.summary
+                );
+                for s in &prov.signals {
+                    let sign = if s.weight >= 0 { "+" } else { "" };
+                    println!(
+                        "  [{}{}] [{}] {} — {}",
+                        sign, s.weight, s.id, s.title, s.evidence
+                    );
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Scrub {

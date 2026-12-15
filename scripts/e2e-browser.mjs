@@ -307,8 +307,8 @@ async function run() {
     if (!scrubbedPhotoText.includes('Clean copy verified') || !scrubbedPhotoText.includes('0 surviving')) {
       throw new Error('Clean photo verification status missing 0 surviving confirmation');
     }
-    if (!scrubbedPhotoText.includes('LSB Bit-Plane Analysis') || !scrubbedPhotoText.includes('Post-Scrub Byte Entropy Delta')) {
-      throw new Error('Dev View missing LSB bit-plane or Post-Scrub Byte Entropy Delta section');
+    if (!scrubbedPhotoText.includes('LSB Bit-Plane Analysis') || !scrubbedPhotoText.includes('Post-Scrub Byte Entropy Delta') || !scrubbedPhotoText.includes('Authoring Kinematics & Provenance')) {
+      throw new Error('Dev View missing LSB bit-plane, Authoring Kinematics, or Post-Scrub Byte Entropy Delta section');
     }
     if (!scrubbedPhotoText.includes('Receipt (.json)')) {
       throw new Error('Scrub Receipt (.json) button missing after clean export');

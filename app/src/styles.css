@@ -169,6 +169,7 @@ button, input, textarea { font: inherit; color: inherit; border-radius: var(--ra
 .chip { display: inline-flex; align-items: center; height: 22px; padding: 0 var(--space-2); border: 1px solid var(--hairline-strong); color: var(--ink-2); font: 400 11px/1 var(--font-data); letter-spacing: .04em; white-space: nowrap; }
 .chip--ok { border-color: var(--mint-line); color: var(--mint-ink); background: var(--mint-tint); }
 .chip--err { border-color: var(--crimson-line); color: var(--crimson-ink); background: var(--crimson-tint); }
+.chip--warn { border-color: var(--amber-line); color: var(--amber-ink); background: var(--amber-tint); }
 .chip--info { border-color: var(--azure-line); color: var(--azure-ink); background: var(--azure-tint); }
 
 /* callouts */

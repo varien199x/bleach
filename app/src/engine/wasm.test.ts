@@ -50,6 +50,8 @@ describe('BLEACH WebAssembly forensic engine', () => {
     expect(rep.findings.some((f) => f.title.includes('Body Serial'))).toBe(true);
     expect(rep.findings.some((f) => f.title.includes('C2PA'))).toBe(true);
     expect(rep.bit_plane).not.toBeNull();
+    expect(rep.provenance).not.toBeNull();
+    expect(rep.provenance?.signals.length).toBeGreaterThan(0);
 
     const { result } = scrubFileWasm(img, {
       prnu_perturbation: true,
@@ -58,6 +60,7 @@ describe('BLEACH WebAssembly forensic engine', () => {
     });
     expect(result.surviving_findings).toBe(0);
     expect(result.removed_findings).toBeGreaterThanOrEqual(8);
+    expect(result.verification_report.provenance?.classification).toBe('programmatic_or_scrubbed');
   });
 
   it('detects PDF incremental revisions, JS, URI beacon, and scrubs clean in both modes', () => {

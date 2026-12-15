@@ -3,6 +3,7 @@ import type {
   DecodedPayload,
   EntropyProfile,
   FileReport,
+  ProvenanceAnalysis,
   ScrubResult,
   TextReport,
 } from '../engine/wasm';
@@ -61,6 +62,62 @@ function EntropyChart({ entropy }: { entropy: EntropyProfile }) {
         })}
       </svg>
       {entropy.anomaly_note && <p className="hint data">{entropy.anomaly_note}</p>}
+    </div>
+  );
+}
+
+function ProvenanceBlock({
+  provenance,
+  afterProvenance,
+}: {
+  provenance: ProvenanceAnalysis;
+  afterProvenance: ProvenanceAnalysis | null;
+}) {
+  const badgeLabel =
+    provenance.classification === 'synthetic_confirmed'
+      ? `SYNTHETIC CONFIRMED · ${provenance.automation_score}/100`
+      : provenance.classification === 'programmatic_or_scrubbed'
+        ? `PROGRAMMATIC / SCRUBBED · ${provenance.automation_score}/100`
+        : provenance.classification === 'organic_interactive'
+          ? `ORGANIC / INTERACTIVE · ${provenance.automation_score}/100`
+          : `MIXED / INCONCLUSIVE · ${provenance.automation_score}/100`;
+
+  const badgeClass =
+    provenance.classification === 'synthetic_confirmed'
+      ? 'chip chip--err'
+      : provenance.classification === 'programmatic_or_scrubbed'
+        ? 'chip chip--warn'
+        : provenance.classification === 'organic_interactive'
+          ? 'chip chip--ok'
+          : 'chip chip--info';
+
+  return (
+    <div className="stack">
+      <div className="row between">
+        <span className="label">Authoring Kinematics &amp; Provenance</span>
+        <span className={badgeClass}>{badgeLabel}</span>
+      </div>
+      <p className="hint data">
+        {provenance.summary}
+        {afterProvenance
+          ? ` Post-scrub kinematics: ${afterProvenance.automation_score}/100 (${afterProvenance.classification.replace(/_/g, ' ')}).`
+          : ''}
+      </p>
+      {provenance.signals.length > 0 && (
+        <div className="stack">
+          {provenance.signals.map((sig) => (
+            <details key={sig.id} className="frame">
+              <summary>
+                <span>{sig.weight >= 0 ? `+${sig.weight}` : `${sig.weight}`}</span>
+                <span className="frame-cat">{sig.direction.toUpperCase()}</span>
+                <span>{sig.title}</span>
+                <span>{sig.id}</span>
+              </summary>
+              <pre>{sig.evidence}</pre>
+            </details>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -231,6 +288,13 @@ export function DevViewPanel({
             })}
           </svg>
         </div>
+      )}
+
+      {mode === 'file' && fileReport?.provenance && (
+        <ProvenanceBlock
+          provenance={fileReport.provenance}
+          afterProvenance={scrubResult?.verification_report.provenance ?? null}
+        />
       )}
 
       {mode === 'file' && fileReport?.bit_plane && <BitPlaneBlock stats={fileReport.bit_plane} />}

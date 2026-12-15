@@ -3,8 +3,11 @@ pub mod demo;
 pub mod image_forensics;
 pub mod ooxml_forensics;
 pub mod pdf_forensics;
+pub mod provenance;
 pub mod receipt;
 pub mod text;
+
+pub use provenance::{ProvenanceAnalysis, ProvenanceClass, ProvenanceSignal, SignalDirection};
 
 pub use receipt::{
     BATCH_RECEIPT_SCHEMA_V2, BatchReceiptBundle, RECEIPT_SCHEMA_V2, ReceiptPayload,
@@ -281,6 +284,7 @@ pub struct FileReport {
     pub decoded_payloads: Vec<DecodedPayload>,
     pub entropy: EntropyProfile,
     pub bit_plane: Option<BitPlaneStats>,
+    pub provenance: Option<ProvenanceAnalysis>,
     pub summary_tags: Vec<String>,
 }
 
@@ -765,7 +769,7 @@ pub(crate) fn finalize_report(
         .filter(|f| f.severity == Severity::Info)
         .count();
 
-    FileReport {
+    let mut report = FileReport {
         format,
         category: format.category().to_string(),
         mime: format.mime().to_string(),
@@ -778,6 +782,9 @@ pub(crate) fn finalize_report(
         decoded_payloads,
         entropy: compute_entropy_profile(data),
         bit_plane,
+        provenance: None,
         summary_tags,
-    }
+    };
+    report.provenance = Some(provenance::analyze_provenance(format, data, &report));
+    report
 }
