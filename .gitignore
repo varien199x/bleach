@@ -6,3 +6,6 @@
 .DS_Store
 Thumbs.db
 *.log
+
+# Local face-evaluation originals, generated masks, receipts and scratch scripts.
+/experiments/face-masking/sample-eval/

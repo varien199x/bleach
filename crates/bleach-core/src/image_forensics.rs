@@ -1259,6 +1259,15 @@ pub fn scrub_image(
     format: FileFormat,
     options: ScrubOptions,
 ) -> Result<(Vec<u8>, FileFormat, Vec<String>), BleachError> {
+    scrub_filtered(data, format, options, None)
+}
+
+pub(crate) fn scrub_filtered(
+    data: &[u8],
+    format: FileFormat,
+    options: ScrubOptions,
+    filter: Option<crate::ImageFilter>,
+) -> Result<(Vec<u8>, FileFormat, Vec<String>), BleachError> {
     // Parse orientation before decoding so we bake visual rotation into raw pixels
     let mut dummy_findings = Vec::new();
     let mut dummy_payloads = Vec::new();
@@ -1352,7 +1361,10 @@ pub fn scrub_image(
         notes.push("Applied CSPRNG-seeded ±2 LSB calibrated pixel perturbation to disrupt PRNU sensor & perceptual-hash fingerprints.".to_string());
     }
 
-    let output_format = if options.prefer_jpeg || format == FileFormat::Jpeg {
+    let output_format = if let Some(apply) = filter {
+        notes.push(apply(&mut rgba)?);
+        FileFormat::Png
+    } else if options.prefer_jpeg || format == FileFormat::Jpeg {
         FileFormat::Jpeg
     } else {
         FileFormat::Png

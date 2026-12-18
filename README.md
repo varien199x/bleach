@@ -57,6 +57,12 @@ See [SECURITY.md](SECURITY.md) for the full threat model, honest limitations, an
 
 ## Standalone CLI (`bleach`) & Automation
 
+This branch also contains an opt-in, CLI-only `--mask-faces` experiment. It can
+miss faces even when the command succeeds; every output requires visual review.
+See [the face-masking handoff](experiments/face-masking/README.md) for setup,
+model and fixture attribution, measured limitations, and suggested next work.
+`verified_clean` and receipt verification do not certify anonymity.
+
 ```bash
 # Build reproducible locked CLI + WASM + web app
 npm run build

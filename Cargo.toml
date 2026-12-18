@@ -30,3 +30,16 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The CLI runs the cascade four times per image.
+[profile.release.package.rustface]
+opt-level = 3
+
+[profile.test.package.rustface]
+opt-level = 3
+
+[profile.release.package.tract-core]
+opt-level = 3
+
+[profile.release.package.tract-linalg]
+opt-level = 3

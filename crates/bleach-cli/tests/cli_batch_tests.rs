@@ -37,6 +37,103 @@ fn bleach_bin() -> &'static str {
 }
 
 #[test]
+fn cli_face_masks_png_receipt_and_refusals() {
+    let dir = TempDir::new("face-masks");
+    let input = dir.path().join("portrait.png");
+    let output = dir.path().join("masked.png");
+    let receipt = dir.path().join("masked.json");
+    fs::write(
+        &input,
+        include_bytes!("../../../experiments/face-masking/fixtures/astronaut.png"),
+    )
+    .unwrap();
+    let scrub = Command::new(bleach_bin())
+        .arg("scrub")
+        .arg(&input)
+        .arg("--mask-faces")
+        .arg("--out")
+        .arg(&output)
+        .arg("--receipt")
+        .arg(&receipt)
+        .output()
+        .unwrap();
+    assert!(
+        scrub.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scrub.stderr)
+    );
+    assert!(String::from_utf8_lossy(&scrub.stdout).contains("REVIEW REQUIRED"));
+    assert!(String::from_utf8_lossy(&scrub.stderr).contains("Visual review required"));
+    let bytes = fs::read(&output).unwrap();
+    assert_eq!(
+        image::guess_format(&bytes).unwrap(),
+        image::ImageFormat::Png
+    );
+    let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    for y in 60..180 {
+        for x in 170..280 {
+            assert_eq!(decoded[(x, y)], image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    let signed: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(signed["output_sha256"], bleach_core::sha256_hex(&bytes));
+    let verify = Command::new(bleach_bin())
+        .args(["receipt", "--verify"])
+        .arg(&receipt)
+        .output()
+        .unwrap();
+    assert!(verify.status.success());
+
+    let refused = dir.path().join("refused.png");
+    let refused_receipt = dir.path().join("refused.json");
+    for flag in ["--batch", "--jpeg", "--uniform-encoder"] {
+        let result = Command::new(bleach_bin())
+            .arg("scrub")
+            .arg(&input)
+            .args(["--mask-faces", flag, "--out"])
+            .arg(&refused)
+            .arg("--receipt")
+            .arg(&refused_receipt)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!refused.exists());
+        assert!(!refused_receipt.exists());
+    }
+    let wrong_extension = dir.path().join("refused.jpg");
+    let result = Command::new(bleach_bin())
+        .arg("scrub")
+        .arg(&input)
+        .args(["--mask-faces", "--out"])
+        .arg(&wrong_extension)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!wrong_extension.exists());
+
+    let blank = dir.path().join("blank.png");
+    image::RgbaImage::from_pixel(128, 128, image::Rgba([255; 4]))
+        .save(&blank)
+        .unwrap();
+    let text = dir.path().join("not-an-image.txt");
+    fs::write(&text, b"Not an image").unwrap();
+    for source in [&blank, &text] {
+        let result = Command::new(bleach_bin())
+            .arg("scrub")
+            .arg(source)
+            .args(["--mask-faces", "--out"])
+            .arg(&refused)
+            .arg("--receipt")
+            .arg(&refused_receipt)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!refused.exists());
+        assert!(!refused_receipt.exists());
+    }
+}
+
+#[test]
 fn cli_receipt_sign_verify_and_tamper_exit_codes() {
     let dir = TempDir::new("receipt");
     let input = dir.path().join("sample.jpg");
