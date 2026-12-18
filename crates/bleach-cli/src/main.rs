@@ -1,3 +1,5 @@
+mod faces;
+
 use bleach_core::demo::{
     generate_demo_audio, generate_demo_docx, generate_demo_image, generate_demo_pdf,
     generate_demo_text,
@@ -68,6 +70,9 @@ enum Commands {
         /// Images: force JPEG output
         #[arg(long)]
         jpeg: bool,
+        /// Experimental Seeta + YuNet face masks, opaque PNG only. Can miss faces. Review every output.
+        #[arg(long, conflicts_with_all = ["batch", "jpeg", "uniform_encoder"])]
+        mask_faces: bool,
         /// Images: force deterministic JPEG quality 92 instead of CSPRNG-jittered quality (85–97)
         #[arg(long)]
         uniform_encoder: bool,
@@ -307,6 +312,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             receipt_key,
             prnu,
             jpeg,
+            mask_faces,
             uniform_encoder,
             nuclear,
             json,
@@ -462,7 +468,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("file");
-            let pre_ext = bleach_core::detect_format(&bytes).extension();
+            let pre_ext = if mask_faces {
+                if out.as_ref().is_some_and(|p| {
+                    !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                }) {
+                    return Err("--mask-faces requires a .png output path".into());
+                }
+                "png"
+            } else {
+                bleach_core::detect_format(&bytes).extension()
+            };
             let provisional_name = out
                 .as_ref()
                 .and_then(|p| p.file_name())
@@ -470,9 +485,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| sanitize_filename(fname, pre_ext));
 
-            let (sterile, result) =
-                scrub_file_with_key(&bytes, opts, secret_key, Some(provisional_name))
-                    .map_err(|e| e.to_string())?;
+            let (sterile, result) = bleach_core::scrub_with_image_filter(
+                &bytes,
+                opts,
+                secret_key,
+                Some(provisional_name),
+                mask_faces.then_some(faces::mask),
+            )
+            .map_err(|e| e.to_string())?;
+            if mask_faces {
+                eprintln!("{}", result.notes.last().expect("image filter note"));
+            }
             let out_path = match out {
                 Some(p) => p,
                 None => {
@@ -498,7 +521,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 println!(
                     "BLEACH {} -> {}",
-                    if result.verified_clean {
+                    if mask_faces && result.verified_clean {
+                        "EXPERIMENTAL FACE MASKS (REVIEW REQUIRED)"
+                    } else if result.verified_clean {
                         "STERILE EXPORT"
                     } else {
                         "PARTIAL EXPORT (RESIDUAL FINDINGS REMAIN)"

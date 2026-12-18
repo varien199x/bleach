@@ -667,6 +667,19 @@ pub fn scrub_file_with_key(
     receipt_secret_key: Option<[u8; 32]>,
     output_filename: Option<String>,
 ) -> Result<(Vec<u8>, ScrubResult), BleachError> {
+    scrub_with_image_filter(data, options, receipt_secret_key, output_filename, None)
+}
+
+/// Runs after orientation and perturbation. The returned note is signed.
+pub type ImageFilter = fn(&mut image::RgbaImage) -> Result<String, BleachError>;
+
+pub fn scrub_with_image_filter(
+    data: &[u8],
+    options: ScrubOptions,
+    receipt_secret_key: Option<[u8; 32]>,
+    output_filename: Option<String>,
+    filter: Option<ImageFilter>,
+) -> Result<(Vec<u8>, ScrubResult), BleachError> {
     if data.is_empty() {
         return Err(BleachError::EmptyInput);
     }
@@ -680,8 +693,11 @@ pub fn scrub_file_with_key(
     let before = inspect_file(data)?;
     let (sterile_bytes, out_format, notes) = match before.format {
         FileFormat::Png | FileFormat::Jpeg | FileFormat::Webp | FileFormat::Tiff => {
-            image_forensics::scrub_image(data, before.format, options)?
+            image_forensics::scrub_filtered(data, before.format, options, filter)?
         }
+        _ if filter.is_some() => return Err(BleachError::UnsupportedFormatDetail(
+            "image filter requires PNG, JPEG, WebP or TIFF".into(),
+        )),
         FileFormat::Pdf => pdf_forensics::scrub_pdf(data, options)?,
         FileFormat::Docx | FileFormat::Xlsx | FileFormat::Pptx => {
             ooxml_forensics::scrub_ooxml(data, before.format)?

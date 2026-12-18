@@ -13,3 +13,6 @@ path = "src/main.rs"
 bleach-core = { path = "../bleach-core", version = "1.0.0" }
 clap = { version = "4.5", features = ["derive"] }
 serde_json = { workspace = true }
+image = { workspace = true }
+rustface = { version = "=0.1.7", default-features = false }
+tract-onnx = "=0.22.1"
