@@ -1079,6 +1079,93 @@ fn pdf_malformed_nesting_reports_note_and_single_revision_rebuild() {
 }
 
 #[test]
+fn pdf_truncated_incomplete_page_tree_refuses_scrub() {
+    // Regression: a PDF truncated mid-page-object (catalog + /Pages survive, the
+    // /Page object is cut off, no trailer/%%EOF) used to scrub with exit success
+    // and verified_clean, exporting a malformed document whose /Kids referenced
+    // a missing object. Scrub must now fail closed and export nothing.
+    let truncated = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OpenAction 6 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Conte";
+    let rep = inspect_file(truncated).expect("inspect truncated pdf");
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.title.contains("Incomplete or Unsupported Page Tree") && !f.removable),
+        "inspect must flag the incomplete page tree, got {:?}",
+        rep.findings
+    );
+    let err = scrub_file(truncated, ScrubOptions::default())
+        .expect_err("truncated PDF must refuse scrub");
+    assert!(
+        err.to_string()
+            .contains("incomplete or unsupported page tree"),
+        "unexpected error: {err}"
+    );
+
+    // Same dangling /Kids reference with a trailer present must also refuse:
+    // the refusal is about the missing page object, not the missing %%EOF.
+    let dangling = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+    assert!(
+        scrub_file(dangling, ScrubOptions::default()).is_err(),
+        "dangling /Kids reference must refuse scrub"
+    );
+
+    // Header-only and empty page tree inputs must not fabricate a document.
+    assert!(scrub_file(b"%PDF-1.4\n", ScrubOptions::default()).is_err());
+    let no_pages = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
+trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+    assert!(
+        scrub_file(no_pages, ScrubOptions::default()).is_err(),
+        "zero-page PDF must refuse scrub"
+    );
+
+    // Inline page dictionaries in /Kids are legal PDF but unsupported by the
+    // rebuild; refuse with an error naming that structure, not a false cycle.
+    let inline_kid = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>] /Count 1 >>\nendobj\n\
+trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+    let err = scrub_file(inline_kid, ScrubOptions::default())
+        .expect_err("inline /Kids page dictionary must refuse scrub");
+    assert!(
+        err.to_string().contains("inline page dictionaries"),
+        "unexpected error: {err}"
+    );
+
+    // An inline /Pages dictionary in the catalog likewise refuses instead of
+    // rebuilding to a malformed catalog.
+    let inline_pages = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages << /Type /Pages /Kids [3 0 R] /Count 1 >> >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 1 0 R /MediaBox [0 0 612 792] >>\nendobj\n\
+trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+    let err = scrub_file(inline_pages, ScrubOptions::default())
+        .expect_err("inline /Pages dictionary must refuse scrub");
+    assert!(
+        err.to_string().contains("inline /Pages dictionary"),
+        "unexpected error: {err}"
+    );
+
+    // A complete page tree still scrubs clean with visible text intact.
+    let valid = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n\
+4 0 obj\n<< /Length 41 >>\nstream\nBT /F1 12 Tf (Hello sterile world) Tj ET\nendstream\nendobj\n\
+trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n";
+    let (sterile, res) = scrub_file(valid, ScrubOptions::default()).expect("scrub valid pdf");
+    assert!(res.verified_clean);
+    assert_eq!(sterile.windows(5).filter(|w| *w == b"%%EOF").count(), 1);
+    assert!(sterile.windows(5).any(|w| w == b"Hello"));
+}
+
+#[test]
 fn jpeg_quality_spread_widened_and_uniform_encoder_override() {
     let raw = generate_demo_image();
     let mut qualities = std::collections::BTreeSet::new();

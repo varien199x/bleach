@@ -524,6 +524,141 @@ fn has_pdf_encryption(data: &[u8], objects: &[PdfObject]) -> bool {
     })
 }
 
+/// Locate the catalog object number: last trailer `/Root N G R` wins (incremental
+/// revisions), falling back to any object declaring `/Catalog`.
+fn find_root_object_num(data: &[u8], objects: &BTreeMap<u32, PdfObject>) -> Option<u32> {
+    let mut root_num = None;
+    for pos in find_all_bytes(data, b"/Root", 64) {
+        if let Some(num) = extract_indirect_ref(data, pos + 5) {
+            root_num = Some(num);
+        }
+    }
+    if root_num.is_none() {
+        for (num, obj) in objects {
+            if find_pdf_key(&obj.body, b"/Catalog").is_some() {
+                root_num = Some(*num);
+                break;
+            }
+        }
+    }
+    root_num
+}
+
+/// Extract indirect references from a `/Kids [...]` array in a dictionary body.
+/// Inline page dictionaries (`/Kids [<< /Type /Page ... >>]`) are legal PDF but
+/// are not indirect objects the rebuild can reference, so they are reported as
+/// an unsupported structure instead of being misread as references (the
+/// `/Parent N G R` inside one otherwise looks like a page-tree cycle).
+fn extract_kids_refs(body: &[u8]) -> Result<Option<Vec<u32>>, String> {
+    let Some(kids_pos) = find_pdf_key(body, b"/Kids") else {
+        return Ok(None);
+    };
+    let Some(open) = find_bytes(&body[kids_pos..], b"[").map(|p| p + kids_pos) else {
+        return Ok(None);
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, &b) in body.iter().enumerate().skip(open) {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b'<' if depth == 1 && body.get(i + 1) == Some(&b'<') => {
+                return Err(
+                    "page tree uses inline page dictionaries in /Kids, which are not supported"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return Ok(None);
+    };
+    let inner = String::from_utf8_lossy(&body[open + 1..close]);
+    let tokens: Vec<&str> = inner
+        .split(|c: char| c.is_ascii_whitespace() || c == '[' || c == ']')
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut refs = Vec::new();
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if tokens[i + 2] == "R"
+            && let Ok(num) = tokens[i].parse::<u32>()
+            && tokens[i + 1].parse::<u16>().is_ok()
+        {
+            refs.push(num);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(Some(refs))
+}
+
+/// Validate that a PDF object set contains a complete page tree reachable from the
+/// catalog: catalog -> /Pages -> /Kids (recursing into nested /Pages nodes), every
+/// referenced object present, and at least one leaf page. Returns the page count.
+/// A truncated PDF whose page objects were cut off fails here instead of being
+/// rebuilt into a malformed document that still claims `verified_clean`.
+fn validate_pdf_page_tree(
+    bodies: &BTreeMap<u32, Vec<u8>>,
+    root_num: u32,
+) -> Result<usize, String> {
+    let root_body = bodies
+        .get(&root_num)
+        .ok_or_else(|| format!("catalog object {root_num} is missing"))?;
+    let pages_pos = find_pdf_key(root_body, b"/Pages")
+        .ok_or_else(|| "catalog has no /Pages entry".to_string())?;
+    // /Pages is normally an indirect reference. An inline dictionary is also
+    // legal PDF, but the structural rebuild emits indirect objects only and
+    // produced a malformed catalog for such input, so refuse it loudly
+    // instead of exporting a broken document that claims verified_clean.
+    let mut stack: Vec<(u32, Vec<u8>)> = Vec::new();
+    if let Some(pages_num) = extract_indirect_ref(root_body, pages_pos + 6) {
+        let pages_body = bodies
+            .get(&pages_num)
+            .ok_or_else(|| format!("page tree references missing object {pages_num}"))?;
+        stack.push((pages_num, pages_body.clone()));
+    } else {
+        return Err(
+            "catalog uses an inline /Pages dictionary, which is not supported".to_string(),
+        );
+    }
+
+    let mut page_count = 0usize;
+    let mut visited_pages_nodes: BTreeSet<u32> = BTreeSet::new();
+    while let Some((node_num, node_body)) = stack.pop() {
+        if !visited_pages_nodes.insert(node_num) {
+            return Err("page tree contains a cycle".to_string());
+        }
+        let kids = extract_kids_refs(&node_body)?
+            .ok_or_else(|| "page tree node has no /Kids array".to_string())?;
+        for kid_num in kids {
+            let kid_body = bodies
+                .get(&kid_num)
+                .ok_or_else(|| format!("page tree references missing object {kid_num}"))?;
+            if find_pdf_key(kid_body, b"/Kids").is_some() {
+                stack.push((kid_num, kid_body.clone()));
+            } else {
+                page_count += 1;
+            }
+        }
+        if visited_pages_nodes.len() > bodies.len() + 1 {
+            return Err("page tree contains a cycle".to_string());
+        }
+    }
+    if page_count == 0 {
+        return Err("page tree contains no pages".to_string());
+    }
+    Ok(page_count)
+}
+
 pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
     let mut findings = Vec::new();
     let mut decoded_payloads = Vec::new();
@@ -686,6 +821,41 @@ pub fn inspect_pdf(data: &[u8]) -> Result<FileReport, BleachError> {
             hex_excerpt: hex_excerpt(data, find_pdf_key(data, b"/Encrypt").unwrap_or(0), 24),
             removable: false,
         });
+    }
+
+    // Incomplete page tree (truncated/malformed input): report it plainly instead of
+    // letting inspect look like a normal document. Non-removable: scrub refuses these
+    // inputs outright rather than exporting a malformed "sterile" rebuild.
+    {
+        let mut bodies: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut by_num: BTreeMap<u32, PdfObject> = BTreeMap::new();
+        for obj in &objects {
+            bodies.insert(obj.num, obj.body.clone());
+            by_num.insert(obj.num, obj.clone());
+        }
+        let tree_check = match find_root_object_num(data, &by_num) {
+            Some(root_num) => validate_pdf_page_tree(&bodies, root_num).map(|_| ()),
+            None => Err("no /Catalog object found".to_string()),
+        };
+        if let Err(reason) = tree_check {
+            seq += 1;
+            if !summary_tags.iter().any(|t| t == "TRUNCATED") {
+                summary_tags.push("TRUNCATED".to_string());
+            }
+            findings.push(Finding {
+                id: format!("pdf-{seq:04}"),
+                category: "CONTAINER".to_string(),
+                title: "Incomplete or Unsupported Page Tree".to_string(),
+                detail: format!(
+                    "{reason}; the document structure is incomplete or unsupported, so scrub refuses it instead of exporting a malformed rebuild"
+                ),
+                severity: Severity::Critical,
+                offset: 0,
+                length: data.len().min(64),
+                hex_excerpt: hex_excerpt(data, 0, 24),
+                removable: false,
+            });
+        }
     }
 
     let info_keys: &[(&[u8], &str, Severity)] = &[
@@ -1103,7 +1273,7 @@ fn is_dangerous_object(body: &[u8]) -> bool {
     is_objstm || has_xmp || has_embedded_eof || is_annot || is_action || is_pure_info
 }
 
-fn extract_visible_text_lines(objects: &[PdfObject], budget: &mut DecompressBudget) -> Vec<String> {
+fn extract_visible_text_lines_raw(objects: &[PdfObject], budget: &mut DecompressBudget) -> Vec<String> {
     let mut lines = Vec::new();
     for obj in objects {
         if is_dangerous_object(&obj.body) {
@@ -1141,6 +1311,11 @@ fn extract_visible_text_lines(objects: &[PdfObject], budget: &mut DecompressBudg
             lines.push(cur_line);
         }
     }
+    lines
+}
+
+fn extract_visible_text_lines(objects: &[PdfObject], budget: &mut DecompressBudget) -> Vec<String> {
+    let mut lines = extract_visible_text_lines_raw(objects, budget);
     if lines.is_empty() {
         lines.push("Flattened sterile document (all metadata, scripts, fonts, and incremental revisions purged).".to_string());
     }
@@ -1275,20 +1450,7 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
         ));
     }
 
-    let mut root_num: Option<u32> = None;
-    for pos in find_all_bytes(data, b"/Root", 64) {
-        if let Some(num) = extract_indirect_ref(data, pos + 5) {
-            root_num = Some(num);
-        }
-    }
-    if root_num.is_none() {
-        for (num, obj) in &latest {
-            if find_pdf_key(&obj.body, b"/Catalog").is_some() {
-                root_num = Some(*num);
-                break;
-            }
-        }
-    }
+    let root_num = find_root_object_num(data, &latest);
 
     let mut info_nums: BTreeSet<u32> = BTreeSet::new();
     for pos in find_all_bytes(data, b"/Info", 64) {
@@ -1298,7 +1460,16 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
     }
 
     let Some(root_obj_num) = root_num else {
-        let lines = extract_visible_text_lines(&all_latest, &mut budget);
+        // No catalog/page tree could be located. Salvage via flatten only when real
+        // visible text can be extracted; otherwise this is truncated or malformed
+        // input and fabricating a placeholder "sterile" document would be a false
+        // success claim, so fail closed like the other format scrubbers.
+        let lines = extract_visible_text_lines_raw(&all_latest, &mut budget);
+        if lines.is_empty() {
+            return Err(BleachError::MalformedContainer(
+                "truncated or malformed PDF: no /Catalog page tree and no extractable text; refusing to export a fabricated document".to_string(),
+            ));
+        }
         let flat = build_nuclear_flattened_pdf(&lines);
         return Ok((
             flat,
@@ -1348,6 +1519,17 @@ pub fn scrub_pdf(data: &[u8], options: ScrubOptions) -> Result<(Vec<u8>, FileFor
         }
         sanitized = strip_font_subset_prefix(&sanitized);
         clean_objects.push((*num, sanitized));
+    }
+
+    // Fail closed on truncated/malformed input: if the rebuilt object set does not
+    // contain a complete page tree (catalog -> /Pages -> existing page objects),
+    // the export would be a malformed document still claiming verified_clean.
+    // Refuse loudly and export nothing, matching truncated-JPEG/OOXML behaviour.
+    let clean_bodies: BTreeMap<u32, Vec<u8>> = clean_objects.iter().cloned().collect();
+    if let Err(reason) = validate_pdf_page_tree(&clean_bodies, root_obj_num) {
+        return Err(BleachError::MalformedContainer(format!(
+            "{reason}; refusing to export a document with an incomplete or unsupported page tree"
+        )));
     }
 
     let rebuilt = emit_clean_pdf(&clean_objects, root_obj_num);
